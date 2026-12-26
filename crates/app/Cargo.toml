@@ -1,0 +1,33 @@
+[package]
+name = "prism"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Native Rust + GPUI desktop client for databases, queues, caches, object storage, Kubernetes, and CI/CD."
+
+[[bin]]
+name = "prism"
+path = "src/main.rs"
+
+[dependencies]
+prism-core.workspace = true
+prism-ui.workspace = true
+prism-ai.workspace = true
+prism-terminal.workspace = true
+prism-provider-postgres.workspace = true
+prism-provider-mssql.workspace = true
+prism-provider-kubernetes.workspace = true
+prism-provider-redis.workspace = true
+prism-provider-rabbitmq.workspace = true
+prism-provider-minio.workspace = true
+prism-provider-jenkins.workspace = true
+prism-provider-mongodb.workspace = true
+gpui-kit.workspace = true
+async-trait.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
+uuid.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,63 @@
+# Rust / Cargo build & profiling output
+/target/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+lcov.info
+
+# Release packaging output
+/dist/
+/release-assets/
+
+# Cargo.lock is committed for the application workspace (do not ignore it here).
+
+# Local environment & runtime secrets/configs (never commit credentials or local dumps)
+.env
+.env.*
+!.env.example
+profiles.json
+ai_settings.json
+copilot_history.json
+ui_settings.json
+*.kubeconfig
+*.pem
+*.key
+*.pfx
+*.p12
+
+# IDE / editor files
+.vscode/
+.idea/
+.zed/
+*.iml
+*.swp
+*.swo
+*~
+
+# Personal local orchestration rules / helper scripts
+AGENTS.local.md
+scripts/generate_prism_assets.py
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
+*.orig
+*.rej
+
+# OS junk
+.DS_Store
+._*
+Thumbs.db
+ehthumbs.db
+desktop.ini
+
+# Website (Astro / Node / Cloudflare Wrangler)
+website/node_modules/
+website/dist/
+website/.astro/
+website/.wrangler/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
