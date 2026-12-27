@@ -5949,3 +5949,61 @@ button.wb-bucket-row:hover {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Blue desktop and daylight surfaces. Service logos and demo data keep their own colors. */
+:root[data-site-theme="dark"] {
+  --k-canvas: #0a1121;
+  --k-island: #101b31;
+  --k-elevated: #182743;
+  --k-ink: #f7faff;
+  --k-muted: #bdc9dd;
+  --k-faint: #94a7c3;
+  --k-accent: #569aff;
+  --k-accent-strong: #2975f5;
+  --k-accent-text: #8bbaff;
+  --k-accent-soft: #2775f526;
+}
+:root[data-site-theme="light"] {
+  --k-canvas: #f6f9ff;
+  --k-ink: #0b2146;
+  --k-muted: #415678;
+  --k-accent: #1863dd;
+  --k-accent-text: #154faa;
+  --k-accent-strong: #104db1;
+}
+.news {
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  gap:10px;
+  position:relative;
+  background:#040b17;
+  color:#e6efff;
+  font-size:13px;
+  min-height:38px;
+  border-bottom:1px solid #ffffff0f;
+}
+.news::before,.news::after {
+  content:"";
+  position:absolute;
+  inset:0 auto 0 0;
+  width:min(20vw,260px);
+  background:repeating-conic-gradient(#357fff 0 25%,transparent 0 50%) 0 0/12px 12px;
+  mask-image:linear-gradient(to right,black,transparent);
+}
+.news::after {left:auto;right:0;transform:scaleX(-1)}
+.nav-download {
+  order:1;
+  background:var(--k-ink);
+  color:var(--k-canvas);
+  padding:7px 14px;
+  font-size:14px;
+  font-weight:550;
+  border-radius:3px;
+}
+.nav-download:hover {background:#80b6ff;color:#06152d}
+img[src="/icons/prism-logo.png"] {filter:hue-rotate(218deg)}
+@media(max-width:550px){
+  .nav-download {display:none}
+  .news::before,.news::after {width:12vw}
+}
