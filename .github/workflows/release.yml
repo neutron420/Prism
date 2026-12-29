@@ -65,11 +65,25 @@ jobs:
             --set-file-version $winVer `
             --set-product-version $winVer
 
-      - name: Upload Windows asset
+          $iscc = @(
+            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress | Out-Host
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=$ver" "/DSourceExe=..\..\dist\prism-windows-x86_64.exe" packaging\windows\prism.iss
+
+      - name: Upload Windows assets
         uses: actions/upload-artifact@v4
         with:
           name: prism-windows-x86_64
-          path: dist/prism-windows-x86_64.exe
+          path: |
+            dist/prism-windows-x86_64.exe
+            dist/Prism-Setup-*.exe
           if-no-files-found: error
 
   build-macos:
@@ -240,7 +254,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd release-assets
-          sha256sum prism-* > SHA256SUMS.txt
+          sha256sum prism-* Prism-Setup-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release
