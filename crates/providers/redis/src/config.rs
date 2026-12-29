@@ -1,12 +1,17 @@
 //! Translation of a Prism [`ConnectionProfile`] into a `redis` endpoint.
 //!
-//! Prism's Redis profiles are plaintext only: [`ServiceKind::supports_tls_mode`] is `false` for
-//! Redis and the `redis` crate is compiled with zero TLS features. A `rediss://` URL is therefore
-//! rejected instead of silently downgrading to plaintext.
+//! Redis supports plaintext (`redis://` / bare host with [`TlsMode::Disable`] or
+//! [`TlsMode::Prefer`]) and TLS (`rediss://`, [`TlsMode::Require`], or [`TlsMode::VerifyFull`])
+//! backed strictly by `rustls` with the `ring` crypto provider.
+//!
+//! Because Redis has no in-band STARTTLS upgrade, a `rediss://` URI always uses TLS and is
+//! rejected when paired with [`TlsMode::Disable`] instead of silently downgrading to plaintext.
 
 use std::fmt;
 
-use prism_core::{AuthMethod, ConnectionProfile, CoreError, CoreResult, SecretStore, ServiceKind};
+use prism_core::{
+    AuthMethod, ConnectionProfile, CoreError, CoreResult, SecretStore, ServiceKind, TlsMode,
+};
 use redis::{
     ConnectionAddr, ConnectionInfo, IntoConnectionInfo, ProtocolVersion, RedisConnectionInfo,
 };
@@ -20,6 +25,15 @@ pub const DEFAULT_PORT: u16 = 6379;
 /// [`KeyValueProvider::list_databases`](prism_core::KeyValueProvider::list_databases)
 /// falls back to the historical default instead of failing the whole listing.
 pub const DEFAULT_DATABASES: u32 = 16;
+
+/// Ensures `rustls` has the `ring` crypto provider installed before opening a TLS connection.
+///
+/// Calling `install_default` is idempotent: if another provider crate already installed `ring`,
+/// the returned `Err` is safely ignored.
+pub(crate) fn ensure_ring_provider() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
 
 /// Credentials used to authenticate a Redis connection.
 ///
@@ -55,24 +69,66 @@ impl fmt::Debug for RedisAuth {
     }
 }
 
+/// Transport security settings resolved for a Redis connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RedisTls {
+    /// Plaintext TCP (`redis://`).
+    #[default]
+    None,
+    /// TLS encrypted with full certificate chain and hostname verification (`VerifyFull` or
+    /// `rediss://` with `Prefer`).
+    VerifyFull,
+    /// TLS encrypted without certificate/hostname verification (`Require`).
+    Insecure,
+}
+
+impl RedisTls {
+    /// Whether TLS is active on this connection.
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Resolves the transport policy from the URL scheme and profile [`TlsMode`].
+    pub fn resolve(url_is_tls: bool, mode: TlsMode) -> CoreResult<Self> {
+        match (url_is_tls, mode) {
+            (true, TlsMode::Disable) => Err(CoreError::InvalidProfile(
+                "rediss:// requires TLS and cannot be used with TLS Mode = Disable".to_string(),
+            )),
+            (true, TlsMode::Prefer | TlsMode::VerifyFull) => Ok(Self::VerifyFull),
+            (true, TlsMode::Require) => Ok(Self::Insecure),
+            (false, TlsMode::Disable | TlsMode::Prefer) => Ok(Self::None),
+            (false, TlsMode::Require) => Ok(Self::Insecure),
+            (false, TlsMode::VerifyFull) => Ok(Self::VerifyFull),
+        }
+    }
+}
+
 /// Resolved network endpoint and credentials of a Redis profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RedisEndpoint {
     host: String,
     port: u16,
     db: u32,
+    tls: RedisTls,
     auth: RedisAuth,
 }
 
 impl RedisEndpoint {
-    /// Creates an endpoint from already resolved parts.
+    /// Creates a plaintext endpoint from already resolved parts.
     pub fn new(host: impl Into<String>, port: u16, db: u32, auth: RedisAuth) -> Self {
         Self {
             host: host.into(),
             port,
             db,
+            tls: RedisTls::None,
             auth,
         }
+    }
+
+    /// Overrides the transport TLS policy on this endpoint.
+    pub fn with_tls(mut self, tls: RedisTls) -> Self {
+        self.tls = tls;
+        self
     }
 
     /// Resolves the endpoint and credentials of `profile`.
@@ -98,20 +154,18 @@ impl RedisEndpoint {
             ));
         }
 
-        if starts_with_ignore_ascii_case(raw, "rediss://") {
-            return Err(CoreError::InvalidProfile(
-                "Redis TLS is not supported by Prism".to_string(),
-            ));
-        }
+        let (authority, url_is_tls) = if starts_with_ignore_ascii_case(raw, "rediss://") {
+            (&raw[9..], true)
+        } else if starts_with_ignore_ascii_case(raw, "redis://") {
+            (&raw[8..], false)
+        } else {
+            (raw, false)
+        };
 
-        let authority = raw
-            .strip_prefix("redis://")
-            .or_else(|| starts_with_ignore_ascii_case(raw, "redis://").then(|| &raw[8..]))
-            .unwrap_or(raw);
         if authority.contains("://") {
             let scheme = authority.split_once("://").map_or("", |(scheme, _)| scheme);
             return Err(CoreError::InvalidProfile(format!(
-                "unsupported URL scheme `{scheme}`; use a plain host name or redis://"
+                "unsupported URL scheme `{scheme}`; use a plain host name, redis://, or rediss://"
             )));
         }
         if authority.contains('@') {
@@ -119,6 +173,8 @@ impl RedisEndpoint {
                 "host must not embed credentials; use the username/password fields".to_string(),
             ));
         }
+
+        let tls = RedisTls::resolve(url_is_tls, profile.tls)?;
 
         let (authority, path_db) = match authority.split_once('/') {
             Some((authority, path)) => (authority, path.trim().parse::<u32>().ok()),
@@ -142,6 +198,7 @@ impl RedisEndpoint {
             host: host.to_string(),
             port,
             db,
+            tls,
             auth,
         })
     }
@@ -159,6 +216,11 @@ impl RedisEndpoint {
     /// Default logical database index of the profile.
     pub fn database(&self) -> u32 {
         self.db
+    }
+
+    /// Resolved TLS transport policy for this endpoint.
+    pub fn tls(&self) -> RedisTls {
+        self.tls
     }
 
     /// Credentials, for tests and diagnostics. The password is already redacted by `Debug`.
@@ -183,26 +245,46 @@ impl RedisEndpoint {
             redis = redis.set_password(password);
         }
 
-        // A TCP address always converts into connection info without an error.
-        ConnectionAddr::Tcp(self.host.clone(), self.port)
-            .into_connection_info()
-            .expect("a TCP connection address is always valid")
+        let addr = match self.tls {
+            RedisTls::None => ConnectionAddr::Tcp(self.host.clone(), self.port),
+            RedisTls::VerifyFull => ConnectionAddr::TcpTls {
+                host: self.host.clone(),
+                port: self.port,
+                insecure: false,
+                tls_params: None,
+            },
+            RedisTls::Insecure => ConnectionAddr::TcpTls {
+                host: self.host.clone(),
+                port: self.port,
+                insecure: true,
+                tls_params: None,
+            },
+        };
+
+        // Both TCP and TcpTls addresses always convert into connection info without an error.
+        addr.into_connection_info()
+            .expect("a TCP/TcpTls connection address is always valid")
             .set_redis_settings(redis)
     }
 
-    /// Password-free URL suitable for logs and UI headers (`redis://host:port/db`).
+    /// Password-free URL suitable for logs and UI headers (`redis://` or `rediss://`).
     pub fn url(&self) -> String {
         self.url_for(self.db)
     }
 
     /// Password-free URL of one logical database.
     pub fn url_for(&self, db: u32) -> String {
+        let scheme = if self.tls.is_enabled() {
+            "rediss"
+        } else {
+            "redis"
+        };
         let host = if self.host.contains(':') && !self.host.starts_with('[') {
             format!("[{}]", self.host)
         } else {
             self.host.clone()
         };
-        format!("redis://{host}:{}/{db}", self.port)
+        format!("{scheme}://{host}:{}/{db}", self.port)
     }
 }
 
@@ -311,6 +393,7 @@ mod tests {
         assert_eq!(endpoint.host(), "redis.internal");
         assert_eq!(endpoint.port(), DEFAULT_PORT);
         assert_eq!(endpoint.database(), 0);
+        assert_eq!(endpoint.tls(), RedisTls::None);
         assert_eq!(endpoint.url(), "redis://redis.internal:6379/0");
     }
 
@@ -336,6 +419,7 @@ mod tests {
         assert_eq!(endpoint.host(), "redis.internal");
         assert_eq!(endpoint.port(), 6390);
         assert_eq!(endpoint.database(), 5);
+        assert_eq!(endpoint.tls(), RedisTls::None);
 
         let profile_database_wins = profile("redis://redis.internal:6390/5", Some("2"));
         let secrets = store_for(&profile_database_wins, "s3cret");
@@ -426,14 +510,62 @@ mod tests {
     }
 
     #[test]
-    fn tls_and_unsupported_schemes_are_rejected() {
-        let secrets = InMemorySecretStore::new();
+    fn rediss_urls_and_tls_modes_resolve_safely() {
+        assert!(ServiceKind::Redis.supports_tls_mode());
 
-        let tls = profile("rediss://redis.internal:6379", None);
+        // rediss:// with default Prefer uses verified TLS and emits rediss:// URL.
+        let tls_prefer = profile("rediss://cache.cloud.example:6380/2", None);
+        let secrets = store_for(&tls_prefer, "s3cret");
+        let endpoint = RedisEndpoint::from_profile(&tls_prefer, &secrets).unwrap();
+        assert_eq!(endpoint.tls(), RedisTls::VerifyFull);
+        assert_eq!(endpoint.url(), "rediss://cache.cloud.example:6380/2");
+        assert_eq!(
+            endpoint.connection_info(2).addr(),
+            &ConnectionAddr::TcpTls {
+                host: "cache.cloud.example".to_string(),
+                port: 6380,
+                insecure: false,
+                tls_params: None,
+            }
+        );
+
+        // rediss:// with Disable must be rejected instead of silently downgrading.
+        let mut tls_disabled = profile("rediss://cache.cloud.example:6380", None);
+        tls_disabled.tls = TlsMode::Disable;
+        let secrets = store_for(&tls_disabled, "s3cret");
         assert!(matches!(
-            RedisEndpoint::from_profile(&tls, &secrets),
-            Err(CoreError::InvalidProfile(message)) if message.contains("TLS")
+            RedisEndpoint::from_profile(&tls_disabled, &secrets),
+            Err(CoreError::InvalidProfile(message)) if message.contains("Disable")
         ));
+
+        // Plain host with Require uses encrypted unverified TLS.
+        let mut plain_require = profile("redis.internal", None);
+        plain_require.tls = TlsMode::Require;
+        let secrets = store_for(&plain_require, "s3cret");
+        let endpoint = RedisEndpoint::from_profile(&plain_require, &secrets).unwrap();
+        assert_eq!(endpoint.tls(), RedisTls::Insecure);
+        assert_eq!(
+            endpoint.connection_info(0).addr(),
+            &ConnectionAddr::TcpTls {
+                host: "redis.internal".to_string(),
+                port: DEFAULT_PORT,
+                insecure: true,
+                tls_params: None,
+            }
+        );
+
+        // Plain host with VerifyFull uses verified TLS.
+        let mut plain_verify = profile("redis.internal", None);
+        plain_verify.tls = TlsMode::VerifyFull;
+        let secrets = store_for(&plain_verify, "s3cret");
+        let endpoint = RedisEndpoint::from_profile(&plain_verify, &secrets).unwrap();
+        assert_eq!(endpoint.tls(), RedisTls::VerifyFull);
+        assert_eq!(endpoint.url(), "rediss://redis.internal:6379/0");
+    }
+
+    #[test]
+    fn unsupported_schemes_and_embedded_credentials_are_rejected() {
+        let secrets = InMemorySecretStore::new();
 
         let other = profile("http://redis.internal", None);
         assert!(matches!(
@@ -444,6 +576,12 @@ mod tests {
         let embedded_credentials = profile("redis://app:s3cret@redis.internal", None);
         assert!(matches!(
             RedisEndpoint::from_profile(&embedded_credentials, &secrets),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        let embedded_tls_credentials = profile("rediss://app:s3cret@redis.internal", None);
+        assert!(matches!(
+            RedisEndpoint::from_profile(&embedded_tls_credentials, &secrets),
             Err(CoreError::InvalidProfile(_))
         ));
 
@@ -497,16 +635,9 @@ mod tests {
         );
         assert_eq!(endpoint.url(), "redis://redis.internal:6379/4");
         assert!(!endpoint.url().contains("secret"));
-    }
 
-    #[test]
-    fn redis_profiles_do_not_support_tls_mode() {
-        // Guards the dependency rule: the crate has no TLS features, so a profile must never ask
-        // for a TLS transport.
-        assert!(!ServiceKind::Redis.supports_tls_mode());
-        let mut profile = profile("redis.internal", None);
-        profile.tls = TlsMode::VerifyFull;
-        let secrets = store_for(&profile, "s3cret");
-        assert!(RedisEndpoint::from_profile(&profile, &secrets).is_ok());
+        let tls = endpoint.with_tls(RedisTls::VerifyFull);
+        assert_eq!(tls.url(), "rediss://redis.internal:6379/4");
+        assert!(!tls.url().contains("secret"));
     }
 }

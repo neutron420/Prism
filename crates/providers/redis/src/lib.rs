@@ -8,15 +8,18 @@
 //! - [`provider`] implements the connection, key/value and thin resource capabilities.
 //! - [`value`] holds I/O-free helpers such as the `INFO keyspace` parser.
 //!
-//! Connections are plaintext only and the `redis` crate is compiled without TLS features; a
-//! `rediss://` URL is rejected by the profile translation instead of being silently downgraded.
+//! Connections support both plaintext (`redis://`) and TLS (`rediss://`) via `rustls` with the
+//! `ring` backend. A `rediss://` URL paired with `TlsMode::Disable` is rejected instead of being
+//! silently downgraded to plaintext.
 
 pub mod config;
 pub mod factory;
 pub mod provider;
 pub mod value;
 
-pub use config::{DEFAULT_DATABASES, DEFAULT_PORT, RedisAuth, RedisEndpoint, parse_database};
+pub use config::{
+    DEFAULT_DATABASES, DEFAULT_PORT, RedisAuth, RedisEndpoint, RedisTls, parse_database,
+};
 pub use factory::RedisProviderFactory;
 pub use provider::RedisProvider;
 pub use value::{DEFAULT_MAX_BYTES, parse_keyspace};
