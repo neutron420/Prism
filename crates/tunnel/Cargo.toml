@@ -1,0 +1,34 @@
+[package]
+name = "prism-tunnel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+prism-core.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync", "macros"] }
+tokio-util.workspace = true
+directories.workspace = true
+tracing.workspace = true
+
+# TLS/Crypto invariant: disable default features on `russh` (which pull `aws-lc-rs`) and use
+# the pure-Rust / `ring` backend exclusively; `./scripts/check-tls-deps.sh` guards the graph.
+russh = { version = "0.67", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+tempfile.workspace = true
+uuid.workspace = true
+rand = "0.10"

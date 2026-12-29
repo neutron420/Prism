@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 prism-core.workspace = true
 prism-terminal.workspace = true
+prism-tunnel.workspace = true
 gpui-kit.workspace = true
 gpui-component = { workspace = true, features = [
     "tree-sitter-sql",

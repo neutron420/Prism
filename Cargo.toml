@@ -6,6 +6,7 @@ members = [
     "crates/app",
     "crates/ai",
     "crates/terminal",
+    "crates/tunnel",
     "crates/providers/postgres",
     "crates/providers/mssql",
     "crates/providers/kubernetes",
@@ -31,6 +32,7 @@ prism-core = { path = "crates/core" }
 prism-ui = { path = "crates/ui" }
 prism-ai = { path = "crates/ai" }
 prism-terminal = { path = "crates/terminal" }
+prism-tunnel = { path = "crates/tunnel" }
 prism-provider-postgres = { path = "crates/providers/postgres" }
 prism-provider-mssql = { path = "crates/providers/mssql" }
 prism-provider-kubernetes = { path = "crates/providers/kubernetes" }

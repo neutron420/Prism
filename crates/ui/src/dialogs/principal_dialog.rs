@@ -73,6 +73,7 @@ impl PrincipalDialogView {
                 let relevant = match event {
                     ConnectionEvent::StateChanged(id) => *id == this.connection_id,
                     ConnectionEvent::CatalogChanged(id, _) => *id == this.connection_id,
+                    ConnectionEvent::SshHostKeyUnknown { .. } => false,
                 };
                 if relevant {
                     this.on_connection_event(cx);

@@ -62,7 +62,7 @@ pub use plan::{
 };
 pub use profile::{
     AuthKind, AuthMethod, ConnectionColor, ConnectionProfile, Environment, PROFILE_SCHEMA_VERSION,
-    SecretKey, ServiceKind, TlsMode,
+    SecretKey, ServiceKind, SshAuthMethod, SshTunnelConfig, TlsMode,
 };
 pub use provider::{
     BuildCommit, BuildDetails, BuildParameter, BuildStatus, BuildSummary, CancellationToken,
