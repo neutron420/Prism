@@ -5,6 +5,7 @@ pub mod cicd_panel;
 pub mod connection_panel;
 pub mod diagram_panel;
 pub mod format_util;
+pub mod history_view;
 pub mod k8s_terminal_panel;
 pub mod kv_panel;
 pub mod log_panel;
@@ -31,6 +32,7 @@ pub use bucket_panel::{BucketPanel, BucketPanelEvent};
 pub use cicd_panel::{CiCdPanel, CiCdPanelEvent};
 pub use connection_panel::{ConnectionPanel, ConnectionPanelEvent};
 pub use diagram_panel::{DiagramLoadState, DiagramPanel, DiagramPanelEvent};
+pub use history_view::{QueryHistoryDialogView, open_query_history_dialog, record_query_execution};
 pub use k8s_terminal_panel::{
     K8sTerminalEvent, K8sTerminalPanel, K8sTerminalState, TerminalServices,
 };

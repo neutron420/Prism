@@ -17,6 +17,8 @@ pub mod object_info;
 pub mod plan;
 pub mod profile;
 pub mod provider;
+pub mod query_history;
+pub mod redact;
 pub mod resource;
 pub mod role_ddl;
 pub mod secrets;
@@ -73,6 +75,11 @@ pub use provider::{
     QueueBindingInfo, QueueConsumerInfo, QueueDetails, QueueInfo, QueueProvider, RoutineKind,
     RoutineRef, SequenceRef, SqlProvider, TableRef, TabularResult, TriggerOutcome, ensure_writable,
 };
+pub use query_history::{
+    HISTORY_SCHEMA_VERSION, MAX_HISTORY_ENTRIES, MAX_SQL_BYTES, QueryHistoryEntry,
+    QueryHistoryStore, QueryStatus, SavedQuery, now_epoch_ms, sanitize_sql,
+};
+pub use redact::{is_sensitive_name, redact_secrets};
 pub use resource::{
     ResourceDetail, ResourceKind, ResourceProvider, ResourceRef, ResourceSummary, StatusLevel,
 };

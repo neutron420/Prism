@@ -9,7 +9,7 @@ use crate::panels::sql_panel::{
     RunQuery, ShowCompletions, ShowObjectInfo,
 };
 
-gpui_kit::actions!(prism, [NewQueryConsole]);
+gpui_kit::actions!(prism, [NewQueryConsole, OpenCommandPalette]);
 
 pub mod connection_color;
 pub mod connections;
@@ -45,6 +45,8 @@ pub fn init(cx: &mut App) {
     syntax::ensure_languages_registered();
     cx.bind_keys([
         KeyBinding::new("ctrl-n", NewConnection, None),
+        KeyBinding::new("ctrl-k", OpenCommandPalette, None),
+        KeyBinding::new("ctrl-shift-p", OpenCommandPalette, None),
         KeyBinding::new("ctrl-shift-q", NewQueryConsole, None),
         KeyBinding::new("ctrl-shift-t", ToggleTheme, None),
         KeyBinding::new("ctrl-b", ToggleSidebar, None),
@@ -69,6 +71,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("tab", NoAction {}, Some("KubeTerminal")),
         KeyBinding::new("shift-tab", NoAction {}, Some("KubeTerminal")),
         KeyBinding::new("ctrl-n", NoAction {}, Some("KubeTerminal")),
+        KeyBinding::new("ctrl-k", NoAction {}, Some("KubeTerminal")),
         KeyBinding::new("ctrl-b", NoAction {}, Some("KubeTerminal")),
     ]);
     theme::restore_theme(cx);
