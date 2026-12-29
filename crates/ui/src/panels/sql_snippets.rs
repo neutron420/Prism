@@ -18,6 +18,10 @@ pub enum SqlDialect {
     Postgres,
     /// Microsoft SQL Server identifiers use bracket quoting when necessary.
     TSql,
+    /// SQLite identifiers use double quotes when necessary.
+    Sqlite,
+    /// MySQL / MariaDB identifiers use backtick quoting when necessary.
+    MySql,
 }
 
 impl SqlDialect {
@@ -25,6 +29,8 @@ impl SqlDialect {
     pub fn from_service_kind(kind: ServiceKind) -> Self {
         match kind {
             ServiceKind::Mssql => Self::TSql,
+            ServiceKind::Sqlite => Self::Sqlite,
+            ServiceKind::MySql => Self::MySql,
             _ => Self::Postgres,
         }
     }
@@ -85,7 +91,7 @@ fn quote_bracket(ident: &str) -> String {
 /// ASCII word identifiers unquoted and brackets everything else.
 pub fn quote_identifier(ident: &str, dialect: SqlDialect) -> String {
     match dialect {
-        SqlDialect::Postgres => {
+        SqlDialect::Postgres | SqlDialect::Sqlite => {
             if is_simple_postgres_identifier(ident) {
                 ident.to_string()
             } else {
@@ -97,6 +103,13 @@ pub fn quote_identifier(ident: &str, dialect: SqlDialect) -> String {
                 ident.to_string()
             } else {
                 quote_bracket(ident)
+            }
+        }
+        SqlDialect::MySql => {
+            if is_simple_tsql_identifier(ident) {
+                ident.to_string()
+            } else {
+                prism_core::quote_mysql_ident(ident)
             }
         }
     }

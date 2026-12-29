@@ -822,6 +822,40 @@ fn map_data_source(source: &RawDataSource) -> ConnectionOutcome {
         return map_mongo_data_source(source, kind, driver_name, name, source_id);
     }
 
+    if kind == ServiceKind::Sqlite {
+        let parsed_url = source
+            .jdbc_url
+            .as_deref()
+            .map(|url| parse_jdbc_url(url, kind))
+            .unwrap_or_default();
+        let Some(path) = parsed_url.database else {
+            return ConnectionOutcome::Skipped(SkippedConnection {
+                name,
+                driver: driver_name,
+                reason: "Missing database file path in DataGrip SQLite connection".to_string(),
+            });
+        };
+        let environment = classify_environment(&name);
+        let read_only = source.read_only || environment == Environment::Prod;
+        let profile_id = Uuid::new_v4();
+        let mut profile = ConnectionProfile::new(
+            name,
+            ServiceKind::Sqlite,
+            environment,
+            path.clone(),
+            AuthMethod::LocalFile { path },
+        );
+        profile.id = profile_id;
+        profile.read_only = read_only;
+        return ConnectionOutcome::Imported(Box::new(ImportedConnection {
+            profile,
+            secret: None,
+            source_id,
+            has_password: false,
+            warnings: parsed_url.warnings,
+        }));
+    }
+
     let mut windows_auth = false;
     if let Some(provider) = non_empty(source.auth_provider.as_deref()) {
         let normalized = normalize_auth_provider(provider);
@@ -1138,6 +1172,22 @@ fn detect_service_kind(
     {
         return Some(ServiceKind::Redis);
     }
+    if tokens
+        .iter()
+        .any(|token| token.contains("mysql") || token.contains("mariadb"))
+        || url_lower.starts_with("jdbc:mysql:")
+        || url_lower.starts_with("jdbc:mariadb:")
+        || url_lower.starts_with("mysql://")
+        || url_lower.starts_with("mariadb://")
+    {
+        return Some(ServiceKind::MySql);
+    }
+    if tokens.iter().any(|token| token.contains("sqlite"))
+        || url_lower.starts_with("jdbc:sqlite:")
+        || url_lower.starts_with("sqlite:")
+    {
+        return Some(ServiceKind::Sqlite);
+    }
     None
 }
 
@@ -1330,6 +1380,9 @@ mod tests {
       <user-name>prod_user</user-name>
       <color>green</color>
     </data-source>
+    <data-source name="Legacy MySQL" uuid="mysql-uuid">
+      <user-name>mysql_user</user-name>
+    </data-source>
   </component>
 </project>
 "##;
@@ -1337,8 +1390,8 @@ mod tests {
         let report =
             import_from_xml_str(data_sources, Some(local_sources), "dataSources.xml").unwrap();
         assert_eq!(report.source_label, "dataSources.xml");
-        assert_eq!(report.imported.len(), 4);
-        assert_eq!(report.skipped.len(), 2);
+        assert_eq!(report.imported.len(), 6);
+        assert!(report.skipped.is_empty());
         assert_eq!(
             report.credentials_warning.as_deref(),
             Some(CREDENTIALS_WARNING)
@@ -1418,13 +1471,24 @@ mod tests {
         }
         assert!(prod.profile.validate().is_ok());
 
-        assert_eq!(report.skipped.len(), 2);
-        assert_eq!(report.skipped[0].name, "Legacy MySQL");
-        assert_eq!(report.skipped[0].driver, "com.mysql.cj.jdbc.Driver");
-        assert_eq!(report.skipped[0].reason, UNSUPPORTED_DATABASE_REASON);
-        assert_eq!(report.skipped[1].name, "Local SQLite");
-        assert_eq!(report.skipped[1].driver, "org.sqlite.JDBC");
-        assert_eq!(report.skipped[1].reason, UNSUPPORTED_DATABASE_REASON);
+        let mysql = imported(&report, "mysql-uuid");
+        assert_eq!(mysql.profile.name, "Legacy MySQL");
+        assert_eq!(mysql.profile.kind, ServiceKind::MySql);
+        assert_eq!(mysql.profile.host, "mysql.internal");
+        assert_eq!(mysql.profile.port, Some(3306));
+        assert_eq!(mysql.profile.database.as_deref(), Some("legacy"));
+        assert!(mysql.profile.validate().is_ok());
+
+        let sqlite = imported(&report, "sqlite-uuid");
+        assert_eq!(sqlite.profile.name, "Local SQLite");
+        assert_eq!(sqlite.profile.kind, ServiceKind::Sqlite);
+        assert_eq!(
+            sqlite.profile.auth,
+            AuthMethod::LocalFile {
+                path: "/tmp/local.db".to_string()
+            }
+        );
+        assert!(sqlite.profile.validate().is_ok());
     }
 
     #[test]

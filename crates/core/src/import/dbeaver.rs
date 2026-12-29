@@ -764,6 +764,50 @@ fn map_connection(
         );
     }
 
+    if kind == ServiceKind::Sqlite {
+        let parsed_url = url
+            .map(|value| parse_jdbc_url(value, kind))
+            .unwrap_or_default();
+        let path = non_empty(config.database.as_deref())
+            .map(str::to_owned)
+            .or(parsed_url.database)
+            .or_else(|| non_empty(config.host.as_deref()).map(str::to_owned));
+        let Some(path) = path else {
+            return ConnectionOutcome::Skipped(SkippedConnection {
+                name,
+                driver: driver.or(provider).unwrap_or("unknown").to_string(),
+                reason: "Missing database file path in DBeaver SQLite connection".to_string(),
+            });
+        };
+        let mut warnings = parsed_url.warnings;
+        append_handler_warnings(config.handlers.as_ref(), &mut warnings);
+        let (environment, environment_read_only) = map_environment(
+            config.environment_type.as_deref(),
+            connection_types,
+            &mut warnings,
+        );
+        let read_only = environment_read_only
+            || environment == Environment::Prod
+            || entry.read_only.unwrap_or(false);
+        let profile_id = Uuid::new_v4();
+        let mut profile = ConnectionProfile::new(
+            name,
+            ServiceKind::Sqlite,
+            environment,
+            path.clone(),
+            AuthMethod::LocalFile { path },
+        );
+        profile.id = profile_id;
+        profile.read_only = read_only;
+        return ConnectionOutcome::Imported(Box::new(ImportedConnection {
+            profile,
+            secret: None,
+            source_id: source_id.to_string(),
+            has_password: false,
+            warnings,
+        }));
+    }
+
     let auth_model = non_empty(config.auth_model.as_deref());
     if kind == ServiceKind::Mssql
         && let Some(model) = auth_model
@@ -1117,6 +1161,22 @@ fn detect_service_kind(
         || url_lower.starts_with("rediss://")
     {
         return Some(ServiceKind::Redis);
+    }
+    if tokens
+        .iter()
+        .any(|token| token.starts_with("mysql") || token.starts_with("mariadb"))
+        || url_lower.starts_with("jdbc:mysql:")
+        || url_lower.starts_with("jdbc:mariadb:")
+        || url_lower.starts_with("mysql://")
+        || url_lower.starts_with("mariadb://")
+    {
+        return Some(ServiceKind::MySql);
+    }
+    if tokens.iter().any(|token| token.starts_with("sqlite"))
+        || url_lower.starts_with("jdbc:sqlite:")
+        || url_lower.starts_with("sqlite:")
+    {
+        return Some(ServiceKind::Sqlite);
     }
     None
 }
@@ -1556,13 +1616,13 @@ pub(super) fn determine_tls_mode(kind: ServiceKind, params: &BTreeMap<String, St
     let explicit_enable = match kind {
         ServiceKind::Mssql => encrypt == Some(true) || ssl == Some(true),
         ServiceKind::Postgres => ssl == Some(true) || encrypt == Some(true),
-        ServiceKind::Redis => ssl == Some(true),
+        ServiceKind::Redis | ServiceKind::MySql => ssl == Some(true),
         _ => false,
     };
     let explicit_disable = match kind {
         ServiceKind::Mssql => encrypt == Some(false) || (encrypt.is_none() && ssl == Some(false)),
         ServiceKind::Postgres => ssl == Some(false) || (ssl.is_none() && encrypt == Some(false)),
-        ServiceKind::Redis => ssl == Some(false),
+        ServiceKind::Redis | ServiceKind::MySql => ssl == Some(false),
         _ => false,
     };
 
@@ -1636,6 +1696,26 @@ pub(super) fn parse_jdbc_url(url: &str, kind: ServiceKind) -> ParsedJdbcUrl {
                 parse_postgres_url(rest, &mut parsed);
                 if strip_prefix_ignore_ascii_case(trimmed, "rediss://").is_some() {
                     parsed.params.insert("ssl".to_string(), "true".to_string());
+                }
+            }
+        }
+        ServiceKind::MySql => {
+            let rest = strip_prefix_ignore_ascii_case(trimmed, "jdbc:mysql://")
+                .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "jdbc:mariadb://"))
+                .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "mysql://"))
+                .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "mariadb://"));
+            if let Some(rest) = rest {
+                parse_postgres_url(rest, &mut parsed);
+            }
+        }
+        ServiceKind::Sqlite => {
+            let rest = strip_prefix_ignore_ascii_case(trimmed, "jdbc:sqlite:")
+                .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "sqlite://"))
+                .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "sqlite:"));
+            if let Some(rest) = rest {
+                let path = rest.split('?').next().unwrap_or(rest).trim();
+                if !path.is_empty() {
+                    parsed.database = Some(path.to_string());
                 }
             }
         }
@@ -2100,7 +2180,8 @@ mod tests {
         }"##;
         let credentials = r##"{
           "pg-1": { "#connection": { "user": "pg_user", "password": "pg-secret" } },
-          "ms-1": { "#connection": { "user": "sa", "password": "Sql-Pass!" } }
+          "ms-1": { "#connection": { "user": "sa", "password": "Sql-Pass!" } },
+          "mysql-1": { "#connection": { "user": "mysql_user", "password": "My-Pass!" } }
         }"##;
         let encrypted_credentials = encrypt_credentials(credentials);
         let archive = build_zip(&[
@@ -2118,10 +2199,14 @@ mod tests {
         let report = import_from_dbp_bytes(&archive, "backup.dbp").unwrap();
         assert_eq!(report.source_label, "backup.dbp");
         assert!(report.credentials_warning.is_none());
-        assert_eq!(report.imported.len(), 2);
-        assert_eq!(report.skipped.len(), 2);
+        assert_eq!(report.imported.len(), 4);
+        assert!(report.skipped.is_empty());
 
-        let warehouse = &report.imported[0];
+        let warehouse = report
+            .imported
+            .iter()
+            .find(|item| item.source_id == "ms-1")
+            .unwrap();
         assert_eq!(warehouse.profile.name, "Warehouse");
         assert_eq!(warehouse.source_id, "ms-1");
         assert_eq!(warehouse.profile.kind, ServiceKind::Mssql);
@@ -2146,7 +2231,11 @@ mod tests {
             other => panic!("expected credentials auth, got {other:?}"),
         }
 
-        let analytics = &report.imported[1];
+        let analytics = report
+            .imported
+            .iter()
+            .find(|item| item.source_id == "pg-1")
+            .unwrap();
         assert_eq!(analytics.profile.name, "Analytics");
         assert_eq!(analytics.source_id, "pg-1");
         assert_eq!(analytics.profile.kind, ServiceKind::Postgres);
@@ -2174,18 +2263,31 @@ mod tests {
             other => panic!("expected credentials auth, got {other:?}"),
         }
 
-        assert_eq!(report.skipped[0].name, "Legacy MySQL");
-        assert_eq!(report.skipped[0].driver, "mysql8");
+        let mysql = report
+            .imported
+            .iter()
+            .find(|item| item.source_id == "mysql-1")
+            .unwrap();
+        assert_eq!(mysql.profile.name, "Legacy MySQL");
+        assert_eq!(mysql.profile.kind, ServiceKind::MySql);
+        assert_eq!(mysql.profile.host, "mysql.internal");
+        assert_eq!(mysql.profile.port, Some(3306));
+        assert!(mysql.profile.validate().is_ok());
+
+        let sqlite = report
+            .imported
+            .iter()
+            .find(|item| item.source_id == "sqlite-1")
+            .unwrap();
+        assert_eq!(sqlite.profile.name, "Local SQLite");
+        assert_eq!(sqlite.profile.kind, ServiceKind::Sqlite);
         assert_eq!(
-            report.skipped[0].reason,
-            "Unsupported database type in Prism"
+            sqlite.profile.auth,
+            AuthMethod::LocalFile {
+                path: "/tmp/test.db".to_string()
+            }
         );
-        assert_eq!(report.skipped[1].name, "Local SQLite");
-        assert_eq!(report.skipped[1].driver, "sqlite_jdbc");
-        assert_eq!(
-            report.skipped[1].reason,
-            "Unsupported database type in Prism"
-        );
+        assert!(sqlite.profile.validate().is_ok());
     }
 
     #[test]

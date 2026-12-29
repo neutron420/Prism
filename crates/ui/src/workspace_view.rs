@@ -202,7 +202,10 @@ async fn wait_until(work: impl Future<Output = ()>, deadline: gpui_kit::Task<()>
 
 /// Whether a service kind is served by the SQL console rather than the generic summary panel.
 pub fn is_sql_kind(kind: ServiceKind) -> bool {
-    matches!(kind, ServiceKind::Postgres | ServiceKind::Mssql)
+    matches!(
+        kind,
+        ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::Sqlite | ServiceKind::MySql
+    )
 }
 
 /// Which panel flavor serves one service kind when its provider is registered.
@@ -233,7 +236,9 @@ pub(crate) fn panel_flavor_for(kind: ServiceKind, provider_registered: bool) -> 
         return PanelFlavor::Generic;
     }
     match kind {
-        ServiceKind::Postgres | ServiceKind::Mssql => PanelFlavor::Sql,
+        ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::Sqlite | ServiceKind::MySql => {
+            PanelFlavor::Sql
+        }
         ServiceKind::Redis => PanelFlavor::Kv,
         ServiceKind::RabbitMq => PanelFlavor::Queue,
         ServiceKind::Minio => PanelFlavor::Bucket,

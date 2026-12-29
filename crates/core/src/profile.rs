@@ -104,11 +104,15 @@ pub enum ServiceKind {
     Jenkins,
     /// MongoDB document database.
     MongoDb,
+    /// SQLite embedded file database.
+    Sqlite,
+    /// MySQL / MariaDB relational database.
+    MySql,
 }
 
 impl ServiceKind {
     /// Every supported service kind.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Postgres,
         Self::Mssql,
         Self::Kubernetes,
@@ -117,6 +121,8 @@ impl ServiceKind {
         Self::Minio,
         Self::Jenkins,
         Self::MongoDb,
+        Self::Sqlite,
+        Self::MySql,
     ];
 
     /// Human readable label used by the UI.
@@ -130,6 +136,8 @@ impl ServiceKind {
             Self::Minio => "MinIO",
             Self::Jenkins => "Jenkins",
             Self::MongoDb => "MongoDB",
+            Self::Sqlite => "SQLite",
+            Self::MySql => "MySQL",
         }
     }
 
@@ -144,17 +152,18 @@ impl ServiceKind {
             Self::Minio => Some(9000),
             Self::Jenkins => Some(8080),
             Self::MongoDb => Some(27017),
+            Self::Sqlite => None,
+            Self::MySql => Some(3306),
         }
     }
 
     /// Whether profiles of this kind honor [`TlsMode`].
     ///
-    /// The other services either speak plaintext by design (RabbitMQ, MinIO) or use their own
-    /// transport (Kubernetes, Jenkins), so the field is ignored for them.
+    /// Local files (SQLite) and services with fixed transports ignore this field.
     pub fn supports_tls_mode(&self) -> bool {
         matches!(
             *self,
-            Self::Postgres | Self::Mssql | Self::MongoDb | Self::Redis
+            Self::Postgres | Self::Mssql | Self::MongoDb | Self::Redis | Self::MySql
         )
     }
 
@@ -177,6 +186,8 @@ impl ServiceKind {
             Self::Minio => &[AuthKind::Credentials],
             Self::Jenkins => &[AuthKind::ApiToken],
             Self::MongoDb => &[AuthKind::Credentials],
+            Self::Sqlite => &[AuthKind::LocalFile],
+            Self::MySql => &[AuthKind::Credentials],
         }
     }
 }
@@ -198,6 +209,8 @@ pub enum AuthKind {
     ApiToken,
     /// Username and password.
     Credentials,
+    /// Local database file path (SQLite).
+    LocalFile,
 }
 
 impl AuthKind {
@@ -208,6 +221,7 @@ impl AuthKind {
             Self::Kubeconfig => "Kubeconfig",
             Self::ApiToken => "API Token",
             Self::Credentials => "Username & Password",
+            Self::LocalFile => "Local File",
         }
     }
 }
@@ -275,6 +289,11 @@ pub enum AuthMethod {
         /// Keyring entry holding the password.
         secret_key: SecretKey,
     },
+    /// Local database file on disk (SQLite).
+    LocalFile {
+        /// Filesystem path to the database file (or `:memory:`).
+        path: String,
+    },
 }
 
 impl AuthMethod {
@@ -285,13 +304,14 @@ impl AuthMethod {
             Self::Kubeconfig { .. } => AuthKind::Kubeconfig,
             Self::ApiToken { .. } => AuthKind::ApiToken,
             Self::Credentials { .. } => AuthKind::Credentials,
+            Self::LocalFile { .. } => AuthKind::LocalFile,
         }
     }
 
     /// Keyring entry holding the secret, if this method uses one.
     pub fn secret_key(&self) -> Option<&SecretKey> {
         match self {
-            Self::WindowsAuth | Self::Kubeconfig { .. } => None,
+            Self::WindowsAuth | Self::Kubeconfig { .. } | Self::LocalFile { .. } => None,
             Self::ApiToken { secret_key, .. } | Self::Credentials { secret_key, .. } => {
                 Some(secret_key)
             }
@@ -422,8 +442,11 @@ impl ConnectionProfile {
             ));
         }
 
-        let uses_kubeconfig = matches!(self.auth, AuthMethod::Kubeconfig { .. });
-        if !uses_kubeconfig && self.host.trim().is_empty() {
+        let uses_local_path = matches!(
+            self.auth,
+            AuthMethod::Kubeconfig { .. } | AuthMethod::LocalFile { .. }
+        );
+        if !uses_local_path && self.host.trim().is_empty() {
             return Err(CoreError::InvalidProfile(
                 "host must not be empty".to_string(),
             ));
@@ -467,6 +490,19 @@ impl ConnectionProfile {
                 if context.trim().is_empty() {
                     return Err(CoreError::InvalidProfile(
                         "kubeconfig context must not be empty".to_string(),
+                    ));
+                }
+            }
+            AuthMethod::LocalFile { path } => {
+                let trimmed = path.trim();
+                if trimmed.is_empty() {
+                    return Err(CoreError::InvalidProfile(
+                        "database file path must not be empty".to_string(),
+                    ));
+                }
+                if trimmed.contains('\0') {
+                    return Err(CoreError::InvalidProfile(
+                        "database file path must not contain NUL bytes".to_string(),
                     ));
                 }
             }
@@ -567,7 +603,7 @@ mod tests {
 
     #[test]
     fn service_kinds_expose_ports_and_auth() {
-        assert_eq!(ServiceKind::ALL.len(), 8);
+        assert_eq!(ServiceKind::ALL.len(), 10);
         assert_eq!(ServiceKind::Postgres.default_port(), Some(5432));
         assert_eq!(ServiceKind::Mssql.default_port(), Some(1433));
         assert_eq!(ServiceKind::Kubernetes.default_port(), None);
@@ -577,6 +613,10 @@ mod tests {
         assert_eq!(ServiceKind::Jenkins.default_port(), Some(8080));
         assert_eq!(ServiceKind::MongoDb.default_port(), Some(27017));
         assert_eq!(ServiceKind::MongoDb.label(), "MongoDB");
+        assert_eq!(ServiceKind::Sqlite.default_port(), None);
+        assert_eq!(ServiceKind::Sqlite.label(), "SQLite");
+        assert_eq!(ServiceKind::MySql.default_port(), Some(3306));
+        assert_eq!(ServiceKind::MySql.label(), "MySQL");
 
         assert_eq!(
             ServiceKind::Postgres.supported_auth(),
@@ -605,6 +645,11 @@ mod tests {
         );
         assert_eq!(
             ServiceKind::MongoDb.supported_auth(),
+            &[AuthKind::Credentials]
+        );
+        assert_eq!(ServiceKind::Sqlite.supported_auth(), &[AuthKind::LocalFile]);
+        assert_eq!(
+            ServiceKind::MySql.supported_auth(),
             &[AuthKind::Credentials]
         );
     }

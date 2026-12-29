@@ -47,6 +47,8 @@ pub(crate) fn dialect_for_kind(kind: ServiceKind) -> Option<Dialect> {
     match kind {
         ServiceKind::Postgres => Some(Dialect::Postgres),
         ServiceKind::Mssql => Some(Dialect::TSql),
+        ServiceKind::Sqlite => Some(Dialect::Sqlite),
+        ServiceKind::MySql => Some(Dialect::MySql),
         _ => None,
     }
 }

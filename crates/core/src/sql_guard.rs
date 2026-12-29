@@ -4,12 +4,13 @@
 //! string literals, splits the input into statements, verifies that every statement starts with a
 //! read-only keyword and that no write/DDL/transaction keyword appears as a standalone token.
 //!
-//! Two dialects are supported: PostgreSQL and T-SQL. The T-SQL path additionally splits scripts
-//! on `GO` batch separators and restricts `SET` to session options that cannot weaken read-only
-//! execution.
+//! Four dialects are supported: PostgreSQL, T-SQL, SQLite, and MySQL/MariaDB. The T-SQL path
+//! additionally splits scripts on `GO` batch separators and restricts `SET` to session options that
+//! cannot weaken read-only execution. SQLite restricts `PRAGMA` to read-only introspection queries.
 //!
-//! Providers must still enforce read-only mode at the protocol level (for example by opening
-//! read-only transactions), because every string based guard can be bypassed by creative SQL.
+//! Providers must still enforce read-only mode at the protocol or OS level (for example by opening
+//! read-only transactions or `SQLITE_OPEN_READ_ONLY`), because every string based guard can be
+//! bypassed by creative SQL.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +27,112 @@ pub enum Dialect {
     Postgres,
     /// Microsoft SQL Server (T-SQL).
     TSql,
+    /// SQLite.
+    Sqlite,
+    /// MySQL / MariaDB.
+    MySql,
 }
+
+/// Keywords that may start a read-only SQLite statement.
+const SQLITE_ALLOWED_PREFIXES: &[&str] = &["SELECT", "WITH", "EXPLAIN", "VALUES", "PRAGMA"];
+
+/// Safe read-only SQLite `PRAGMA` names accepted without an assignment (`=`).
+const SQLITE_SAFE_PRAGMAS: &[&str] = &[
+    "TABLE_INFO",
+    "TABLE_XINFO",
+    "INDEX_LIST",
+    "INDEX_INFO",
+    "INDEX_XINFO",
+    "FOREIGN_KEY_LIST",
+    "FOREIGN_KEY_CHECK",
+    "DATABASE_LIST",
+    "SCHEMA_VERSION",
+    "USER_VERSION",
+    "DATA_VERSION",
+    "INTEGRITY_CHECK",
+    "QUICK_CHECK",
+    "COMPILE_OPTIONS",
+    "ENCODING",
+    "PAGE_COUNT",
+    "PAGE_SIZE",
+    "JOURNAL_MODE",
+    "QUERY_ONLY",
+    "FOREIGN_KEYS",
+];
+
+/// Keywords that must never appear as standalone tokens in a read-only SQLite statement.
+const SQLITE_FORBIDDEN_KEYWORDS: &[&str] = &[
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "REPLACE",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "VACUUM",
+    "REINDEX",
+    "ATTACH",
+    "DETACH",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "RELEASE",
+    "ANALYZE",
+];
+
+/// Keywords that may start a read-only MySQL / MariaDB statement.
+const MYSQL_ALLOWED_PREFIXES: &[&str] = &[
+    "SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "VALUES", "TABLE",
+];
+
+/// Keywords that must never appear as standalone tokens in a read-only MySQL / MariaDB statement.
+const MYSQL_FORBIDDEN_KEYWORDS: &[&str] = &[
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "REPLACE",
+    "MERGE",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "TRUNCATE",
+    "RENAME",
+    "GRANT",
+    "REVOKE",
+    "SET",
+    "USE",
+    "CALL",
+    "DO",
+    "HANDLER",
+    "LOAD",
+    "INTO",
+    "LOCK",
+    "UNLOCK",
+    "KILL",
+    "SHUTDOWN",
+    "FLUSH",
+    "ANALYZE",
+    "OPTIMIZE",
+    "REPAIR",
+    "BEGIN",
+    "START",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "RELEASE",
+    "PREPARE",
+    "EXECUTE",
+    "DEALLOCATE",
+    "RESET",
+    "PURGE",
+    "INSTALL",
+    "UNINSTALL",
+    "CHECK",
+    "CHECKSUM",
+    "CACHE",
+    "BINLOG",
+];
 
 /// Keywords that may start a read-only PostgreSQL statement.
 ///
@@ -234,7 +340,7 @@ pub fn is_read_only_dialect(sql: &str, dialect: Dialect) -> bool {
 pub fn ensure_read_only_dialect(sql: &str, dialect: Dialect) -> CoreResult<()> {
     let cleaned = strip_literals_and_comments(sql, dialect, true)?;
     match dialect {
-        Dialect::Postgres => check_script(&cleaned, dialect),
+        Dialect::Postgres | Dialect::Sqlite | Dialect::MySql => check_script(&cleaned, dialect),
         Dialect::TSql => split_batches(&cleaned)
             .into_iter()
             .try_for_each(|batch| check_script(batch, dialect)),
@@ -269,7 +375,7 @@ pub fn ensure_explainable(
     }
 
     match dialect {
-        Dialect::Postgres => Ok(()),
+        Dialect::Postgres | Dialect::Sqlite | Dialect::MySql => Ok(()),
         Dialect::TSql => {
             if has_go_separator_line(sql) {
                 return Err(CoreError::Query(
@@ -435,6 +541,8 @@ fn check_script(cleaned: &str, dialect: Dialect) -> CoreResult<()> {
         let allowed = match dialect {
             Dialect::Postgres => POSTGRES_ALLOWED_PREFIXES,
             Dialect::TSql => TSQL_ALLOWED_PREFIXES,
+            Dialect::Sqlite => SQLITE_ALLOWED_PREFIXES,
+            Dialect::MySql => MYSQL_ALLOWED_PREFIXES,
         };
         if !allowed.contains(&first.as_str()) {
             return Err(CoreError::ReadOnlyViolation(
@@ -445,7 +553,85 @@ fn check_script(cleaned: &str, dialect: Dialect) -> CoreResult<()> {
         match dialect {
             Dialect::Postgres => check_postgres_statement(&tokens)?,
             Dialect::TSql => check_tsql_statement(&tokens)?,
+            Dialect::Sqlite => check_sqlite_statement(statement, &tokens)?,
+            Dialect::MySql => check_mysql_statement(&tokens)?,
         }
+    }
+
+    Ok(())
+}
+
+/// Applies the SQLite-specific token rules.
+fn check_sqlite_statement(raw_cleaned: &str, tokens: &[String]) -> CoreResult<()> {
+    let Some(first) = tokens.first() else {
+        return Ok(());
+    };
+
+    if first == "PRAGMA" {
+        if raw_cleaned.contains('=') {
+            return Err(CoreError::ReadOnlyViolation(
+                "statement is not read-only".into(),
+            ));
+        }
+        // Allow optional schema prefix: `PRAGMA main.table_info(...)`.
+        let pragma_name = if tokens.len() >= 3 && raw_cleaned.contains('.') {
+            tokens.get(2)
+        } else {
+            tokens.get(1)
+        };
+        let Some(pragma_name) = pragma_name else {
+            return Err(CoreError::ReadOnlyViolation(
+                "statement is not read-only".into(),
+            ));
+        };
+        if !SQLITE_SAFE_PRAGMAS.contains(&pragma_name.as_str()) {
+            return Err(CoreError::ReadOnlyViolation(
+                "statement is not read-only".into(),
+            ));
+        }
+    }
+
+    if tokens
+        .iter()
+        .any(|token| SQLITE_FORBIDDEN_KEYWORDS.contains(&token.as_str()))
+    {
+        return Err(CoreError::ReadOnlyViolation(
+            "statement is not read-only".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Applies the MySQL / MariaDB-specific token rules.
+fn check_mysql_statement(tokens: &[String]) -> CoreResult<()> {
+    let Some(first) = tokens.first() else {
+        return Ok(());
+    };
+
+    if first == "EXPLAIN"
+        && tokens
+            .iter()
+            .any(|token| token == "ANALYZE" || token == "ANALYSE")
+    {
+        return Err(CoreError::ReadOnlyViolation(
+            "statement is not read-only".into(),
+        ));
+    }
+
+    if has_row_lock(tokens) {
+        return Err(CoreError::ReadOnlyViolation(
+            "statement is not read-only".into(),
+        ));
+    }
+
+    if tokens
+        .iter()
+        .any(|token| MYSQL_FORBIDDEN_KEYWORDS.contains(&token.as_str()))
+    {
+        return Err(CoreError::ReadOnlyViolation(
+            "statement is not read-only".into(),
+        ));
     }
 
     Ok(())
@@ -803,10 +989,38 @@ fn strip_literals_and_comments(sql: &str, dialect: Dialect, strict: bool) -> Cor
             // as an operator/identifier character, so stripping it could hide statements from
             // the guard (`#` is Postgres XOR). Reject them unless T-SQL relaxed scanning is
             // explicitly requested (writable actual plans may reference `#temp` tables).
+            '`' if dialect == Dialect::MySql => {
+                i += 1;
+                loop {
+                    let Some(&current) = chars.get(i) else {
+                        return Err(CoreError::ReadOnlyViolation(
+                            "statement is not read-only".into(),
+                        ));
+                    };
+                    if current == '`' {
+                        if chars.get(i + 1) == Some(&'`') {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                cleaned.push_str(" __QIDENT__ ");
+            }
             '`' => {
                 return Err(CoreError::ReadOnlyViolation(
                     "statement is not read-only".into(),
                 ));
+            }
+            '#' if dialect == Dialect::MySql => {
+                i += 1;
+                while i < chars.len() && chars[i] != '\n' && chars[i] != '\r' {
+                    i += 1;
+                }
+                cleaned.push(' ');
             }
             '#' if dialect == Dialect::TSql && !strict => {
                 cleaned.push('#');
@@ -1692,5 +1906,83 @@ mod tests {
             vec!["/* nested /* GO */ GO */ SELECT 1", "SELECT 2"]
         );
         assert_eq!(split_batches("-- GO\nSELECT 1"), vec!["-- GO\nSELECT 1"]);
+    }
+
+    #[test]
+    fn sqlite_read_only_guard_allows_safe_queries_and_blocks_writes_and_pragmas() {
+        for ok in [
+            "SELECT * FROM users LIMIT 10",
+            "WITH cte AS (SELECT 1) SELECT * FROM cte",
+            "EXPLAIN QUERY PLAN SELECT * FROM users",
+            "PRAGMA table_info('users')",
+            "PRAGMA main.foreign_key_list('orders')",
+            "PRAGMA database_list",
+        ] {
+            assert!(
+                ensure_read_only_dialect(ok, Dialect::Sqlite).is_ok(),
+                "expected allowed SQLite SQL: {ok}"
+            );
+        }
+        for bad in [
+            "INSERT INTO users VALUES (1, 'a')",
+            "UPDATE users SET name = 'x'",
+            "DELETE FROM users",
+            "DROP TABLE users",
+            "ATTACH DATABASE '/tmp/other.db' AS other",
+            "DETACH DATABASE other",
+            "VACUUM",
+            "REINDEX",
+            "PRAGMA query_only = OFF",
+            "PRAGMA writable_schema = ON",
+            "PRAGMA journal_mode = WAL",
+            "PRAGMA unknown_pragma",
+        ] {
+            assert!(
+                matches!(
+                    ensure_read_only_dialect(bad, Dialect::Sqlite),
+                    Err(CoreError::ReadOnlyViolation(_))
+                ),
+                "expected blocked SQLite SQL: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn mysql_read_only_guard_handles_backticks_hashes_and_blocks_writes() {
+        for ok in [
+            "SELECT `id`, `name` FROM `shop`.`users` LIMIT 10",
+            "SELECT 1 # trailing mysql comment\n",
+            "SHOW TABLES",
+            "DESCRIBE `users`",
+            "EXPLAIN SELECT * FROM `users`",
+            "SELECT `drop` FROM `users`",
+        ] {
+            assert!(
+                ensure_read_only_dialect(ok, Dialect::MySql).is_ok(),
+                "expected allowed MySQL SQL: {ok}"
+            );
+        }
+        for bad in [
+            "INSERT INTO `users` VALUES (1)",
+            "REPLACE INTO `users` VALUES (1)",
+            "SELECT * INTO OUTFILE '/tmp/dump.csv' FROM users",
+            "LOAD DATA INFILE '/etc/passwd' INTO TABLE users",
+            "SET GLOBAL read_only = 0",
+            "USE mysql",
+            "CALL dangerous_proc()",
+            "EXPLAIN ANALYZE SELECT * FROM users",
+            "SELECT * FROM users FOR UPDATE",
+            "SELECT * FROM users FOR SHARE",
+            "SELECT 'a\\b' FROM users",
+            "SELECT `unterminated",
+        ] {
+            assert!(
+                matches!(
+                    ensure_read_only_dialect(bad, Dialect::MySql),
+                    Err(CoreError::ReadOnlyViolation(_))
+                ),
+                "expected blocked MySQL SQL: {bad}"
+            );
+        }
     }
 }

@@ -37,6 +37,20 @@ pub fn quote_tsql_ident(ident: &str) -> String {
     quoted
 }
 
+/// Quotes a MySQL / MariaDB identifier with backticks, doubling embedded backticks.
+pub fn quote_mysql_ident(ident: &str) -> String {
+    let mut quoted = String::with_capacity(ident.len() + 2);
+    quoted.push('`');
+    for character in ident.chars() {
+        if character == '`' {
+            quoted.push('`');
+        }
+        quoted.push(character);
+    }
+    quoted.push('`');
+    quoted
+}
+
 /// Builds `SELECT * FROM <table> LIMIT <limit>` with quoted identifiers.
 pub fn select_preview(table: &TableRef, limit: usize) -> String {
     match &table.schema {
@@ -51,10 +65,22 @@ pub fn select_preview(table: &TableRef, limit: usize) -> String {
 
 /// Builds the dialect-appropriate table preview statement.
 ///
-/// Postgres uses `LIMIT`, while SQL Server uses `TOP (n)` and bracket-quoted identifiers.
+/// Postgres and SQLite use `LIMIT` with double quotes, MySQL uses `LIMIT` with backticks, and
+/// SQL Server uses `TOP (n)` and bracket-quoted identifiers.
 pub fn select_preview_dialect(table: &TableRef, limit: usize, dialect: Dialect) -> String {
     match dialect {
-        Dialect::Postgres => select_preview(table, limit),
+        Dialect::Postgres | Dialect::Sqlite => select_preview(table, limit),
+        Dialect::MySql => match &table.schema {
+            Some(schema) => format!(
+                "SELECT * FROM {}.{} LIMIT {limit}",
+                quote_mysql_ident(schema),
+                quote_mysql_ident(&table.name)
+            ),
+            None => format!(
+                "SELECT * FROM {} LIMIT {limit}",
+                quote_mysql_ident(&table.name)
+            ),
+        },
         Dialect::TSql => match &table.schema {
             Some(schema) => format!(
                 "SELECT TOP ({limit}) * FROM {}.{}",
@@ -72,10 +98,11 @@ pub fn select_preview_dialect(table: &TableRef, limit: usize, dialect: Dialect) 
 /// Parses a possibly qualified object name into one to three identifier parts.
 ///
 /// Leading/trailing whitespace and a single optional trailing `;` are ignored. Parts may be bare
-/// identifiers, double-quoted identifiers (with `""` escapes), or, for [`Dialect::TSql`],
-/// bracket-quoted identifiers (with `]]` escapes). Bare identifiers follow the SQL folding rules:
-/// PostgreSQL folds them to lower case while quoted identifiers keep their exact spelling.
-/// Anything else, including whitespace around dots or more than three parts, is rejected.
+/// identifiers, double-quoted identifiers (with `""` escapes), bracket-quoted identifiers for
+/// [`Dialect::TSql`] (with `]]` escapes), or backtick-quoted identifiers for [`Dialect::MySql`]
+/// (with `` `` `` escapes). Bare identifiers follow SQL folding rules: PostgreSQL folds them to
+/// lower case while quoted identifiers keep their exact spelling. Anything else, including
+/// whitespace around dots or more than three parts, is rejected.
 pub fn parse_object_name(raw: &str, dialect: Dialect) -> Option<Vec<String>> {
     let trimmed = raw.trim();
     let trimmed = match trimmed.strip_suffix(';') {
@@ -110,6 +137,7 @@ fn parse_identifier_part(input: &str, dialect: Dialect) -> Option<(String, &str)
     match first {
         '"' => parse_quoted_part(input, '"', '"'),
         '[' if dialect == Dialect::TSql => parse_quoted_part(input, '[', ']'),
+        '`' if dialect == Dialect::MySql => parse_quoted_part(input, '`', '`'),
         ch if is_bare_identifier_start(ch, dialect) => {
             let end = input
                 .char_indices()
@@ -119,7 +147,7 @@ fn parse_identifier_part(input: &str, dialect: Dialect) -> Option<(String, &str)
             let part = &input[..end];
             let part = match dialect {
                 Dialect::Postgres => part.to_lowercase(),
-                Dialect::TSql => part.to_string(),
+                Dialect::TSql | Dialect::Sqlite | Dialect::MySql => part.to_string(),
             };
             Some((part, &input[end..]))
         }
@@ -239,6 +267,15 @@ pub fn identifier_at(
             }
             b'[' if dialect == Dialect::TSql => {
                 if let Some(end) = scan_quoted_identifier(sql, index, b']') {
+                    tokens.push(IdentToken { start: index, end });
+                    index = end;
+                } else {
+                    forbidden.push(index..sql.len());
+                    index = sql.len();
+                }
+            }
+            b'`' if dialect == Dialect::MySql => {
+                if let Some(end) = scan_quoted_identifier(sql, index, b'`') {
                     tokens.push(IdentToken { start: index, end });
                     index = end;
                 } else {

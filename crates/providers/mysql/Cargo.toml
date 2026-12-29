@@ -1,0 +1,22 @@
+[package]
+name = "prism-provider-mysql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+prism-core.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }
+tokio-util.workspace = true
+async-trait.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+
+# TLS rule: rustls with the ring backend only. Never enable `default-rustls` (which pulls
+# aws-lc-rs) or `native-tls`; `./scripts/check-tls-deps.sh` guards the graph.
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring", "chrono"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

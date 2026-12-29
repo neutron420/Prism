@@ -78,7 +78,7 @@ pub mod brand {
     pub const LOGO_PNG: &[u8] = include_bytes!("../assets/prism-logo.png");
 }
 
-/// Full-colour brand marks for the eight infrastructure services.
+/// Full-colour brand marks for the ten infrastructure services.
 ///
 /// Like [`brand`], these are rasterised in colour with [`img`](gpui_kit::img), never through
 /// [`svg`](gpui_kit::svg), which would tint the artwork as a monochrome mask.
@@ -99,6 +99,10 @@ pub mod services {
     pub const JENKINS_PATH: &str = "icons/services/jenkins.svg";
     /// Asset path of the MongoDB green leaf.
     pub const MONGODB_PATH: &str = "icons/services/mongodb.svg";
+    /// Asset path of the SQLite database feather mark.
+    pub const SQLITE_PATH: &str = "icons/services/sqlite.svg";
+    /// Asset path of the MySQL / MariaDB dolphin mark.
+    pub const MYSQL_PATH: &str = "icons/services/mysql.svg";
 
     /// Raw bytes of the PostgreSQL mark.
     pub const POSTGRES_SVG: &[u8] = include_bytes!("../assets/services/postgres.svg");
@@ -116,9 +120,13 @@ pub mod services {
     pub const JENKINS_SVG: &[u8] = include_bytes!("../assets/services/jenkins.svg");
     /// Raw bytes of the MongoDB mark.
     pub const MONGODB_SVG: &[u8] = include_bytes!("../assets/services/mongodb.svg");
+    /// Raw bytes of the SQLite mark.
+    pub const SQLITE_SVG: &[u8] = include_bytes!("../assets/services/sqlite.svg");
+    /// Raw bytes of the MySQL mark.
+    pub const MYSQL_SVG: &[u8] = include_bytes!("../assets/services/mysql.svg");
 
     /// Every service brand asset paired with its path, in [`ServiceKind::ALL`] order.
-    pub const ALL: [(&str, &[u8]); 8] = [
+    pub const ALL: [(&str, &[u8]); 10] = [
         (POSTGRES_PATH, POSTGRES_SVG),
         (MSSQL_PATH, MSSQL_SVG),
         (KUBERNETES_PATH, KUBERNETES_SVG),
@@ -127,6 +135,8 @@ pub mod services {
         (MINIO_PATH, MINIO_SVG),
         (JENKINS_PATH, JENKINS_SVG),
         (MONGODB_PATH, MONGODB_SVG),
+        (SQLITE_PATH, SQLITE_SVG),
+        (MYSQL_PATH, MYSQL_SVG),
     ];
 }
 
@@ -170,7 +180,11 @@ pub use gpui_kit::assets::IconName as Lucide;
 /// Surfaces that can paint full-colour artwork should use [`service_brand_icon`] instead.
 pub fn service_icon(kind: ServiceKind) -> Lucide {
     match kind {
-        ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::MongoDb => Lucide::Database,
+        ServiceKind::Postgres
+        | ServiceKind::Mssql
+        | ServiceKind::MongoDb
+        | ServiceKind::Sqlite
+        | ServiceKind::MySql => Lucide::Database,
         ServiceKind::Kubernetes => Lucide::Server,
         ServiceKind::Redis => Lucide::Zap,
         ServiceKind::RabbitMq => Lucide::Network,
@@ -190,6 +204,8 @@ pub fn service_icon_path(kind: ServiceKind) -> &'static str {
         ServiceKind::Minio => services::MINIO_PATH,
         ServiceKind::Jenkins => services::JENKINS_PATH,
         ServiceKind::MongoDb => services::MONGODB_PATH,
+        ServiceKind::Sqlite => services::SQLITE_PATH,
+        ServiceKind::MySql => services::MYSQL_PATH,
     }
 }
 

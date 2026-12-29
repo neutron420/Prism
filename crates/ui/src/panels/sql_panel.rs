@@ -476,8 +476,9 @@ fn truncate_reason(reason: &str, max_chars: usize) -> String {
 /// Quotes an optional schema and object name for `describe_object`.
 pub(crate) fn quote_object_parts(schema: &str, name: &str, dialect: Dialect) -> String {
     let quote = |part: &str| match dialect {
-        Dialect::Postgres => quote_ident(part),
+        Dialect::Postgres | Dialect::Sqlite => quote_ident(part),
         Dialect::TSql => quote_tsql_ident(part),
+        Dialect::MySql => prism_core::quote_mysql_ident(part),
     };
     let schema = schema.trim();
     if schema.is_empty() {
@@ -3705,6 +3706,8 @@ impl SqlPanel {
     fn dialect(&self) -> Dialect {
         match self.profile.kind {
             ServiceKind::Mssql => Dialect::TSql,
+            ServiceKind::Sqlite => Dialect::Sqlite,
+            ServiceKind::MySql => Dialect::MySql,
             _ => Dialect::Postgres,
         }
     }

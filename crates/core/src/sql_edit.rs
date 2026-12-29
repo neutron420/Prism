@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::error::{CoreError, CoreResult};
 use crate::provider::CellValue;
 use crate::sql_guard::{Dialect, ensure_read_only_dialect};
-use crate::sql_util::{quote_ident, quote_tsql_ident};
+use crate::sql_util::{quote_ident, quote_mysql_ident, quote_tsql_ident};
 
 /// Coarse value classification used to choose safe SQL rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,9 +256,16 @@ fn tokenize_gate_sql(sql: &str, dialect: Dialect) -> Result<Vec<SpannedToken>, S
             continue;
         }
 
-        if current == '"' || (dialect == Dialect::TSql && current == '[') {
+        if current == '"'
+            || (dialect == Dialect::TSql && current == '[')
+            || (dialect == Dialect::MySql && current == '`')
+        {
             let start = index;
-            let closing = if current == '"' { '"' } else { ']' };
+            let closing = match current {
+                '[' => ']',
+                '`' => '`',
+                _ => '"',
+            };
             index += 1;
             let mut identifier = String::new();
             let mut closed = false;
@@ -865,7 +872,7 @@ pub fn key_predicate(
                         "'false'".to_string()
                     }
                 }
-                Dialect::TSql => {
+                Dialect::TSql | Dialect::Sqlite | Dialect::MySql => {
                     if *value {
                         "1".to_string()
                     } else {
@@ -886,7 +893,7 @@ pub fn key_predicate(
                     return Err("key text must not contain backslash or NUL characters".to_string());
                 }
                 match dialect {
-                    Dialect::Postgres => pg_literal(text),
+                    Dialect::Postgres | Dialect::Sqlite | Dialect::MySql => pg_literal(text),
                     Dialect::TSql => {
                         let literal = tsql_literal(text);
                         if mssql_builtin_type(sql_type).is_some() {
@@ -1155,7 +1162,14 @@ pub fn build_update(target: &EditTarget, row: &RowEdit) -> CoreResult<UpdateStat
     }
 
     let table_parts = match target.dialect {
-        Dialect::Postgres => vec![target.schema.clone(), target.table.clone()],
+        Dialect::Postgres | Dialect::MySql => vec![target.schema.clone(), target.table.clone()],
+        Dialect::Sqlite => {
+            if target.schema.is_empty() {
+                vec![target.table.clone()]
+            } else {
+                vec![target.schema.clone(), target.table.clone()]
+            }
+        }
         Dialect::TSql => match &target.database {
             Some(database) if !database.is_empty() => {
                 vec![
@@ -1187,13 +1201,13 @@ impl Renderer<'_> {
             Self::Preview => match value {
                 CellValue::Null => "NULL".to_string(),
                 CellValue::Text(text) | CellValue::Other(text) => match dialect {
-                    Dialect::Postgres => pg_literal(text),
+                    Dialect::Postgres | Dialect::Sqlite | Dialect::MySql => pg_literal(text),
                     Dialect::TSql => tsql_literal(text),
                 },
                 other => {
                     let text = other.to_string();
                     match dialect {
-                        Dialect::Postgres => pg_literal(&text),
+                        Dialect::Postgres | Dialect::Sqlite | Dialect::MySql => pg_literal(&text),
                         Dialect::TSql => tsql_literal(&text),
                     }
                 }
@@ -1204,6 +1218,8 @@ impl Renderer<'_> {
                 match dialect {
                     Dialect::Postgres => format!("${index}"),
                     Dialect::TSql => format!("@P{index}"),
+                    Dialect::Sqlite => format!("?{index}"),
+                    Dialect::MySql => "?".to_string(),
                 }
             }
         }
@@ -1349,8 +1365,9 @@ fn wrap_mssql_convert(
 
 fn quote_identifier(dialect: Dialect, identifier: &str) -> String {
     match dialect {
-        Dialect::Postgres => quote_ident(identifier),
+        Dialect::Postgres | Dialect::Sqlite => quote_ident(identifier),
         Dialect::TSql => quote_tsql_ident(identifier),
+        Dialect::MySql => quote_mysql_ident(identifier),
     }
 }
 

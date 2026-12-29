@@ -261,7 +261,9 @@ fn resolve_auth(
             username,
             secret_key,
         } => (username.clone().unwrap_or_default(), secret_key),
-        AuthMethod::WindowsAuth | AuthMethod::Kubeconfig { .. } => return Ok(None),
+        AuthMethod::WindowsAuth | AuthMethod::Kubeconfig { .. } | AuthMethod::LocalFile { .. } => {
+            return Ok(None);
+        }
     };
 
     let password = secrets
