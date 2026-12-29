@@ -1,6 +1,7 @@
 //! Modal dialogs and their pure form logic.
 
 pub mod ai_settings_dialog;
+pub mod command_palette;
 pub mod connection_dialog;
 pub mod database_picker_dialog;
 pub mod datagrip_import_dialog;
@@ -12,6 +13,10 @@ pub mod role_dialog;
 pub mod service_picker_dialog;
 
 pub use ai_settings_dialog::{AiSettingsDialogView, AiSettingsForm, open_ai_settings_dialog};
+pub use command_palette::{
+    CommandPaletteView, PaletteCategory, PaletteItem, PaletteMatcher, PalettePayload,
+    open_command_palette, score_match,
+};
 pub use connection_dialog::{
     ConnectionDialogView, ConnectionFormData, FieldError, FormField, open_edit_connection_dialog,
     open_new_connection_dialog,

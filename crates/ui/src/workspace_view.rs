@@ -3285,6 +3285,200 @@ impl WorkspaceView {
         dialogs::open_edit_connection_dialog(profile, self.profiles.clone(), window, cx);
     }
 
+    fn open_command_palette_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut items = vec![
+            dialogs::PaletteItem {
+                title: "New Connection".to_string(),
+                subtitle: "Ctrl+N".to_string(),
+                category: dialogs::PaletteCategory::Action,
+                service_kind: None,
+                environment: None,
+                payload: dialogs::PalettePayload::Action("new_connection"),
+            },
+            dialogs::PaletteItem {
+                title: "New Query Console".to_string(),
+                subtitle: "Ctrl+Shift+Q".to_string(),
+                category: dialogs::PaletteCategory::Action,
+                service_kind: None,
+                environment: None,
+                payload: dialogs::PalettePayload::Action("new_console"),
+            },
+            dialogs::PaletteItem {
+                title: "Query History".to_string(),
+                subtitle: "Search, pin, or re-run redacted SQL history".to_string(),
+                category: dialogs::PaletteCategory::Action,
+                service_kind: None,
+                environment: None,
+                payload: dialogs::PalettePayload::Action("query_history"),
+            },
+            dialogs::PaletteItem {
+                title: "Import from DBeaver…".to_string(),
+                subtitle: "Local workspace or .dbp archive".to_string(),
+                category: dialogs::PaletteCategory::Action,
+                service_kind: None,
+                environment: None,
+                payload: dialogs::PalettePayload::Action("import_dbeaver"),
+            },
+            dialogs::PaletteItem {
+                title: "Import from DataGrip…".to_string(),
+                subtitle: "dataSources.xml or clipboard".to_string(),
+                category: dialogs::PaletteCategory::Action,
+                service_kind: None,
+                environment: None,
+                payload: dialogs::PalettePayload::Action("import_datagrip"),
+            },
+            dialogs::PaletteItem {
+                title: "Toggle Sidebar".to_string(),
+                subtitle: "Ctrl+B".to_string(),
+                category: dialogs::PaletteCategory::Action,
+                service_kind: None,
+                environment: None,
+                payload: dialogs::PalettePayload::Action("toggle_sidebar"),
+            },
+            dialogs::PaletteItem {
+                title: "Toggle Copilot".to_string(),
+                subtitle: "Ctrl+Shift+I".to_string(),
+                category: dialogs::PaletteCategory::Action,
+                service_kind: None,
+                environment: None,
+                payload: dialogs::PalettePayload::Action("toggle_copilot"),
+            },
+            dialogs::PaletteItem {
+                title: "Toggle Light / Dark Theme".to_string(),
+                subtitle: "Ctrl+Shift+T".to_string(),
+                category: dialogs::PaletteCategory::Action,
+                service_kind: None,
+                environment: None,
+                payload: dialogs::PalettePayload::Action("toggle_theme"),
+            },
+        ];
+
+        for profile in self.profiles.read(cx).profiles.clone() {
+            let subtitle = match profile.port {
+                Some(port) => format!("{} · {}:{}", profile.kind.label(), profile.host, port),
+                None => format!("{} · {}", profile.kind.label(), profile.host),
+            };
+            items.push(dialogs::PaletteItem {
+                title: profile.name,
+                subtitle,
+                category: dialogs::PaletteCategory::Connection,
+                service_kind: Some(profile.kind),
+                environment: Some(profile.environment),
+                payload: dialogs::PalettePayload::Connection(profile.id),
+            });
+        }
+
+        if let Ok(store) = prism_core::QueryHistoryStore::open_default() {
+            for entry in store.list().unwrap_or_default().into_iter().take(25) {
+                let preview: String = entry
+                    .sql
+                    .lines()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(100)
+                    .collect();
+                items.push(dialogs::PaletteItem {
+                    title: preview,
+                    subtitle: entry.connection_name,
+                    category: dialogs::PaletteCategory::Query,
+                    service_kind: Some(entry.service_kind),
+                    environment: Some(entry.environment),
+                    payload: dialogs::PalettePayload::Query {
+                        connection_id: Some(entry.connection_id),
+                        sql: entry.sql,
+                    },
+                });
+            }
+        }
+
+        for entry in theme::list_themes() {
+            items.push(dialogs::PaletteItem {
+                title: entry.name,
+                subtitle: if entry.is_custom {
+                    "Custom theme".to_string()
+                } else {
+                    "Built-in theme".to_string()
+                },
+                category: dialogs::PaletteCategory::Theme,
+                service_kind: None,
+                environment: None,
+                payload: dialogs::PalettePayload::Theme(entry.id),
+            });
+        }
+
+        let workspace = cx.entity().downgrade();
+        dialogs::open_command_palette(
+            items,
+            move |payload, window, cx| {
+                let workspace = workspace.clone();
+                match payload {
+                    dialogs::PalettePayload::Action(action) => {
+                        let _ = workspace.update(cx, |this, cx| match action {
+                            "new_connection" => this.open_service_picker(window, cx),
+                            "new_console" => this.new_query_console(window, cx),
+                            "import_dbeaver" => this.open_dbeaver_import_dialog(window, cx),
+                            "import_datagrip" => this.open_datagrip_import_dialog(window, cx),
+                            "toggle_sidebar" => this.toggle_sidebar(cx),
+                            "toggle_copilot" => this.toggle_copilot(cx),
+                            "toggle_theme" => theme::toggle_theme(window, cx),
+                            "query_history" => {
+                                let ws_insert = cx.entity().downgrade();
+                                crate::panels::open_query_history_dialog(
+                                    None,
+                                    move |sql, window, cx| {
+                                        let _ = ws_insert.update(cx, |this, cx| {
+                                            this.open_command_palette_query(None, sql, window, cx);
+                                        });
+                                    },
+                                    move |sql, _window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(sql));
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
+                            _ => {}
+                        });
+                    }
+                    dialogs::PalettePayload::Connection(id) => {
+                        let _ = workspace.update(cx, |this, cx| {
+                            this.open_connection(id, window, cx);
+                        });
+                    }
+                    dialogs::PalettePayload::Query { connection_id, sql } => {
+                        let _ = workspace.update(cx, |this, cx| {
+                            this.open_command_palette_query(connection_id, sql, window, cx);
+                        });
+                    }
+                    dialogs::PalettePayload::Theme(id) => {
+                        theme::apply_theme(&id, Some(window), cx);
+                    }
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn open_command_palette_query(
+        &mut self,
+        connection_id: Option<Uuid>,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = connection_id
+            && let Some(profile) = self.profiles.read(cx).profile(id).cloned()
+            && is_sql_kind(profile.kind)
+        {
+            self.open_connection(id, window, cx);
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(sql));
+        self.new_query_console(window, cx);
+    }
+
     fn open_service_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dbeaver_workspace = cx.entity();
         let datagrip_workspace = cx.entity();
@@ -5455,6 +5649,11 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &ToggleCopilot, _, cx| {
                 this.toggle_copilot(cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &crate::OpenCommandPalette, window, cx| {
+                    this.open_command_palette_dialog(window, cx);
+                }),
+            )
             .child(self.render_title_bar(cx))
             .child(self.render_workspace_body(cx))
             .child(self.status_bar.clone())

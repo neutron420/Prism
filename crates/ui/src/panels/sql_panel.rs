@@ -3555,6 +3555,18 @@ impl SqlPanel {
                         duration_ms: elapsed_ms,
                     },
                 );
+                #[cfg(not(test))]
+                if !sql.trim().is_empty() {
+                    crate::panels::record_query_execution(
+                        &self.profile,
+                        result_database.clone(),
+                        sql.clone(),
+                        elapsed_ms,
+                        result.rows_affected.or(Some(rows as u64)),
+                        prism_core::QueryStatus::Success,
+                        cx,
+                    );
+                }
                 if replace_unpinned {
                     self.result_tabs
                         .retain(|tab| tab.pinned || tab.has_pending_edits(cx));
@@ -3622,12 +3634,36 @@ impl SqlPanel {
                 }
             }
             Err(CoreError::Cancelled) => {
+                #[cfg(not(test))]
+                if !sql.trim().is_empty() {
+                    crate::panels::record_query_execution(
+                        &self.profile,
+                        result_database.clone(),
+                        sql.clone(),
+                        0,
+                        None,
+                        prism_core::QueryStatus::Cancelled,
+                        cx,
+                    );
+                }
                 self.record_output(result_database, sql, OutputLogStatus::Cancelled);
                 self.status = RunStatus::Cancelled;
                 false
             }
             Err(err) => {
                 let message = err.to_string();
+                #[cfg(not(test))]
+                if !sql.trim().is_empty() {
+                    crate::panels::record_query_execution(
+                        &self.profile,
+                        result_database.clone(),
+                        sql.clone(),
+                        0,
+                        None,
+                        prism_core::QueryStatus::Error(message.clone()),
+                        cx,
+                    );
+                }
                 self.record_output(
                     result_database,
                     sql,
@@ -4655,6 +4691,49 @@ impl SqlPanel {
             .child(run_control)
             .child(self.render_explain_menu(can_run, cx))
             .child(self.render_execution_mode_menu(cx))
+            .child(
+                Button::new("sql-history-btn")
+                    .ghost()
+                    .small()
+                    .tooltip("Query history (redacted local log)")
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Icon::from(Lucide::Clock)
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(div().text_xs().font_medium().child("History")),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let panel_insert = cx.entity().downgrade();
+                        let panel_run = cx.entity().downgrade();
+                        let conn_id = this.profile.id;
+                        crate::panels::open_query_history_dialog(
+                            Some(conn_id),
+                            move |sql, window, cx| {
+                                let _ = panel_insert.update(cx, |this, cx| {
+                                    this.editor.update(cx, |editor, cx| {
+                                        editor.set_value(sql, window, cx);
+                                    });
+                                    cx.notify();
+                                });
+                            },
+                            move |sql, window, cx| {
+                                let _ = panel_run.update(cx, |this, cx| {
+                                    this.editor.update(cx, |editor, cx| {
+                                        editor.set_value(sql.clone(), window, cx);
+                                    });
+                                    this.execute_query_text(sql, window, cx);
+                                });
+                            },
+                            window,
+                            cx,
+                        );
+                    })),
+            )
             .child(toolbar_divider(theme.border))
             .child(
                 Button::new("sql-ai-toggle")
