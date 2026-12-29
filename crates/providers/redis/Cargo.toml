@@ -13,10 +13,10 @@ serde_json.workspace = true
 uuid.workspace = true
 tracing.workspace = true
 
-# TLS rule: Prism has zero `redis` TLS features on purpose. Profiles for Redis are plaintext
-# only (see ServiceKind::supports_tls_mode), so neither `tls-native-tls` nor any rustls variant
-# may be enabled here; `./scripts/check-tls-deps.sh` guards the graph.
-redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager"] }
+# TLS rule: rustls with the ring backend only. Never enable `tls-native-tls`,
+# `tokio-native-tls-comp`, or any aws-lc feature; `./scripts/check-tls-deps.sh` guards the graph.
+redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager", "tokio-rustls-comp", "tls-rustls-webpki-roots", "tls-rustls-insecure"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

@@ -1556,11 +1556,13 @@ pub(super) fn determine_tls_mode(kind: ServiceKind, params: &BTreeMap<String, St
     let explicit_enable = match kind {
         ServiceKind::Mssql => encrypt == Some(true) || ssl == Some(true),
         ServiceKind::Postgres => ssl == Some(true) || encrypt == Some(true),
+        ServiceKind::Redis => ssl == Some(true),
         _ => false,
     };
     let explicit_disable = match kind {
         ServiceKind::Mssql => encrypt == Some(false) || (encrypt.is_none() && ssl == Some(false)),
         ServiceKind::Postgres => ssl == Some(false) || (ssl.is_none() && encrypt == Some(false)),
+        ServiceKind::Redis => ssl == Some(false),
         _ => false,
     };
 
@@ -1634,9 +1636,6 @@ pub(super) fn parse_jdbc_url(url: &str, kind: ServiceKind) -> ParsedJdbcUrl {
                 parse_postgres_url(rest, &mut parsed);
                 if strip_prefix_ignore_ascii_case(trimmed, "rediss://").is_some() {
                     parsed.params.insert("ssl".to_string(), "true".to_string());
-                    parsed
-                        .warnings
-                        .push("Redis TLS (rediss://) is not configured automatically".to_string());
                 }
             }
         }
@@ -2720,9 +2719,7 @@ mod tests {
         );
 
         let redis = imported(&report, "redis-rediss");
-        assert!(redis.warnings.iter().any(|warning| {
-            warning.contains("Redis TLS (rediss://) is not configured automatically")
-        }));
+        assert_eq!(redis.profile.tls, TlsMode::VerifyFull);
     }
 
     #[test]

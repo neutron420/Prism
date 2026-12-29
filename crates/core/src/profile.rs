@@ -149,10 +149,13 @@ impl ServiceKind {
 
     /// Whether profiles of this kind honor [`TlsMode`].
     ///
-    /// The other services either speak plaintext by design (Redis, RabbitMQ, MinIO) or use their
-    /// own transport (Kubernetes, Jenkins), so the field is ignored for them.
+    /// The other services either speak plaintext by design (RabbitMQ, MinIO) or use their own
+    /// transport (Kubernetes, Jenkins), so the field is ignored for them.
     pub fn supports_tls_mode(&self) -> bool {
-        matches!(*self, Self::Postgres | Self::Mssql | Self::MongoDb)
+        matches!(
+            *self,
+            Self::Postgres | Self::Mssql | Self::MongoDb | Self::Redis
+        )
     }
 
     /// Whether a credentials profile may omit the username.
@@ -916,8 +919,8 @@ mod tests {
         assert!(ServiceKind::Postgres.supports_tls_mode());
         assert!(ServiceKind::Mssql.supports_tls_mode());
         assert!(ServiceKind::MongoDb.supports_tls_mode());
+        assert!(ServiceKind::Redis.supports_tls_mode());
         assert!(!ServiceKind::Kubernetes.supports_tls_mode());
-        assert!(!ServiceKind::Redis.supports_tls_mode());
         assert!(!ServiceKind::RabbitMq.supports_tls_mode());
         assert!(!ServiceKind::Minio.supports_tls_mode());
         assert!(!ServiceKind::Jenkins.supports_tls_mode());

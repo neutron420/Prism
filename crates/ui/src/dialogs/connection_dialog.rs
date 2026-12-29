@@ -1396,13 +1396,21 @@ impl Render for ConnectionDialogView {
         }
 
         if kind.supports_tls_mode() {
-            let tls_hint = if kind == ServiceKind::MongoDb {
-                "Prefer uses verified TLS for mongodb+srv:// URIs and plaintext for plain \
-                 hosts. Require encrypts the connection; Verify Full also checks the \
-                 certificate chain and host name."
-            } else {
-                "Require encrypts the connection; Verify Full also checks the \
-                 certificate chain and host name."
+            let tls_hint = match kind {
+                ServiceKind::MongoDb => {
+                    "Prefer uses verified TLS for mongodb+srv:// URIs and plaintext for plain \
+                     hosts. Require encrypts the connection; Verify Full also checks the \
+                     certificate chain and host name."
+                }
+                ServiceKind::Redis => {
+                    "Prefer uses verified TLS for rediss:// URIs and plaintext for plain \
+                     hosts (Redis has no STARTTLS). Require encrypts the connection; Verify \
+                     Full also checks the certificate chain and host name."
+                }
+                _ => {
+                    "Require encrypts the connection; Verify Full also checks the \
+                     certificate chain and host name."
+                }
             };
             server_children.push(
                 v_flex()

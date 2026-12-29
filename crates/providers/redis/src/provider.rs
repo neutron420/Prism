@@ -65,6 +65,9 @@ impl ConnectionPool {
             return Ok(manager.clone());
         }
 
+        if self.endpoint.tls().is_enabled() {
+            crate::config::ensure_ring_provider();
+        }
         let client = Client::open(self.endpoint.connection_info(db))
             .map_err(|err| map_redis_error("could not build the Redis client", err))?;
         let config = ConnectionManagerConfig::new()

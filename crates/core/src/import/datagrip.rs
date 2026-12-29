@@ -1521,14 +1521,7 @@ mod tests {
 
         let redis = imported(&report, "redis-uuid");
         assert_eq!(redis.profile.kind, ServiceKind::Redis);
-        assert!(
-            redis
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("Redis TLS (rediss://)")),
-            "{:?}",
-            redis.warnings
-        );
+        assert_eq!(redis.profile.tls, TlsMode::VerifyFull);
         assert!(
             redis.warnings.iter().any(|warning| warning == SSH_WARNING),
             "{:?}",
