@@ -250,6 +250,16 @@ impl SecretKey {
         Self(crate::ai::AI_API_KEY_SECRET.to_string())
     }
 
+    /// Keyring entry name for a profile's SSH tunnel password.
+    pub fn for_ssh_password(id: Uuid) -> Self {
+        Self(format!("ssh_password:{id}"))
+    }
+
+    /// Keyring entry name for a profile's SSH private key passphrase.
+    pub fn for_ssh_passphrase(id: Uuid) -> Self {
+        Self(format!("ssh_passphrase:{id}"))
+    }
+
     /// Borrow the underlying keyring entry name.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -315,6 +325,90 @@ impl AuthMethod {
             Self::ApiToken { secret_key, .. } | Self::Credentials { secret_key, .. } => {
                 Some(secret_key)
             }
+        }
+    }
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+/// How an SSH tunnel authenticates to the bastion host.
+///
+/// Passwords and key passphrases live only in [`SecretStore`](crate::secrets::SecretStore) and
+/// are referenced via [`SecretKey`]. Private key contents are read lazily from `path` at connect
+/// time and never stored inside `profiles.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SshAuthMethod {
+    /// Authenticate with an SSH password stored in the OS keyring.
+    Password {
+        /// Keyring entry holding the bastion password.
+        secret_key: SecretKey,
+    },
+    /// Authenticate with a local private key file and optional keyring passphrase.
+    PrivateKey {
+        /// Filesystem path to the private key (for example `~/.ssh/id_ed25519`).
+        path: String,
+        /// Optional keyring entry holding the private key passphrase.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase_key: Option<SecretKey>,
+    },
+}
+
+/// Optional SSH bastion tunnel configuration attached to a [`ConnectionProfile`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshTunnelConfig {
+    /// Bastion host name or IP address.
+    pub host: String,
+    /// Bastion SSH port (defaults to `22`).
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    /// Bastion SSH login username.
+    pub username: String,
+    /// Authentication method used against the bastion host.
+    pub auth: SshAuthMethod,
+}
+
+impl SshTunnelConfig {
+    /// Validates bastion settings without reading secrets or touching the filesystem.
+    pub fn validate(&self) -> CoreResult<()> {
+        if self.host.trim().is_empty() {
+            return Err(CoreError::InvalidProfile(
+                "SSH bastion host must not be empty".to_string(),
+            ));
+        }
+        if self.port == 0 {
+            return Err(CoreError::InvalidProfile(
+                "SSH bastion port must be between 1 and 65535".to_string(),
+            ));
+        }
+        if self.username.trim().is_empty() {
+            return Err(CoreError::InvalidProfile(
+                "SSH username must not be empty".to_string(),
+            ));
+        }
+        if let SshAuthMethod::PrivateKey { path, .. } = &self.auth {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::InvalidProfile(
+                    "SSH private key path must not be empty".to_string(),
+                ));
+            }
+            if trimmed.contains('\0') {
+                return Err(CoreError::InvalidProfile(
+                    "SSH private key path must not contain NUL bytes".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Keyring entry holding the SSH password or key passphrase, if any.
+    pub fn secret_key(&self) -> Option<&SecretKey> {
+        match &self.auth {
+            SshAuthMethod::Password { secret_key } => Some(secret_key),
+            SshAuthMethod::PrivateKey { passphrase_key, .. } => passphrase_key.as_ref(),
         }
     }
 }
@@ -405,6 +499,16 @@ pub struct ConnectionProfile {
     /// Optional accent color used to visually group connections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<ConnectionColor>,
+    /// Optional SSH bastion tunnel used to reach the target service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_tunnel: Option<SshTunnelConfig>,
+    /// Transient TLS server name override (SNI + certificate hostname verification).
+    ///
+    /// Never serialized to `profiles.json`. When a connection is forwarded over an SSH tunnel to
+    /// `127.0.0.1:<local_port>`, the original remote hostname is carried here so
+    /// [`TlsMode::VerifyFull`] keeps validating the server's real certificate.
+    #[serde(skip)]
+    pub tls_server_name: Option<String>,
 }
 
 impl ConnectionProfile {
@@ -431,6 +535,8 @@ impl ConnectionProfile {
             tls: TlsMode::Prefer,
             tags: Vec::new(),
             color: None,
+            ssh_tunnel: None,
+            tls_server_name: None,
         }
     }
 
@@ -516,6 +622,15 @@ impl ConnectionProfile {
                     ));
                 }
             }
+        }
+
+        if let Some(tunnel) = &self.ssh_tunnel {
+            if self.kind == ServiceKind::Sqlite {
+                return Err(CoreError::InvalidProfile(
+                    "SQLite is a local file database and cannot use an SSH tunnel".to_string(),
+                ));
+            }
+            tunnel.validate()?;
         }
 
         Ok(())

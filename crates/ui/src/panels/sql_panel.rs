@@ -1978,6 +1978,7 @@ impl SqlPanel {
                         cx.notify();
                     }
                 }
+                ConnectionEvent::SshHostKeyUnknown { .. } => {}
             },
         );
         self._subscriptions.push(connection_subscription);

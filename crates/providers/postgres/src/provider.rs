@@ -91,9 +91,17 @@ enum TlsSetup {
 
 impl TlsSetup {
     fn for_mode(mode: ProfileTlsMode) -> CoreResult<Self> {
+        Self::for_mode_with_server_name(mode, None)
+    }
+
+    fn for_mode_with_server_name(
+        mode: ProfileTlsMode,
+        server_name: Option<&str>,
+    ) -> CoreResult<Self> {
         match mode {
             ProfileTlsMode::Disable => Ok(Self::None),
-            ProfileTlsMode::Prefer => match tls::make_connector(mode) {
+            ProfileTlsMode::Prefer => match tls::make_connector_with_server_name(mode, server_name)
+            {
                 Ok(Some(connector)) => Ok(Self::Rustls(connector)),
                 Ok(None) => Ok(Self::None),
                 Err(err) => {
@@ -105,9 +113,10 @@ impl TlsSetup {
                 }
             },
             ProfileTlsMode::Require | ProfileTlsMode::VerifyFull => {
-                let connector = tls::make_connector(mode)?.ok_or_else(|| {
-                    CoreError::Internal(format!("{mode:?} must build a TLS connector"))
-                })?;
+                let connector = tls::make_connector_with_server_name(mode, server_name)?
+                    .ok_or_else(|| {
+                        CoreError::Internal(format!("{mode:?} must build a TLS connector"))
+                    })?;
                 Ok(Self::Rustls(connector))
             }
         }
@@ -1993,7 +2002,8 @@ impl ProviderFactory for PostgresProviderFactory {
             .map(str::trim)
             .is_some_and(|database| !database.is_empty());
         let config = build_config(profile, password)?;
-        let tls = TlsSetup::for_mode(profile.tls)?;
+        let tls =
+            TlsSetup::for_mode_with_server_name(profile.tls, profile.tls_server_name.as_deref())?;
 
         match PostgresProvider::open(config.clone(), profile.id, profile.read_only, tls.clone())
             .await

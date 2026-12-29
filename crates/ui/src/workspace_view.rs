@@ -713,10 +713,63 @@ impl WorkspaceView {
         subscriptions.push(cx.subscribe_in(
             &connections,
             window,
-            |this, _, event: &ConnectionEvent, window, cx| {
-                if matches!(event, ConnectionEvent::StateChanged(_)) {
+            |this, _, event: &ConnectionEvent, window, cx| match event {
+                ConnectionEvent::StateChanged(_) => {
                     this.try_open_demo(window, cx);
                 }
+                ConnectionEvent::SshHostKeyUnknown {
+                    connection_id,
+                    challenge,
+                } => {
+                    let connection_id = *connection_id;
+                    let challenge = challenge.clone();
+                    let connections = this.connections.clone();
+                    window.open_dialog(cx, move |dialog, _, cx| {
+                        let challenge_for_ok = challenge.clone();
+                        let connections_for_ok = connections.clone();
+                        let theme = cx.theme();
+                        dialog
+                            .title("Trust SSH Bastion Host Key?")
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .text_sm()
+                                    .child(format!(
+                                        "Connecting to {}:{} for the first time.",
+                                        challenge.host, challenge.port
+                                    ))
+                                    .child(
+                                        div()
+                                            .p_2()
+                                            .rounded(px(6.))
+                                            .bg(theme.secondary)
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_xs()
+                                            .child(format!(
+                                                "{} {}",
+                                                challenge.algorithm, challenge.fingerprint
+                                            )),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(theme.muted_foreground).child(
+                                            "Verify this fingerprint matches your bastion server \
+                                             before trusting it in known_hosts.",
+                                        ),
+                                    ),
+                            )
+                            .on_ok(move |_, _, cx| {
+                                if let Ok(store) = prism_tunnel::KnownHostsStore::open_default()
+                                    && store.trust(&challenge_for_ok).is_ok()
+                                {
+                                    connections_for_ok.update(cx, |manager, cx| {
+                                        manager.ensure_connected(connection_id, cx);
+                                    });
+                                }
+                                true
+                            })
+                    });
+                }
+                ConnectionEvent::CatalogChanged(_, _) => {}
             },
         ));
 

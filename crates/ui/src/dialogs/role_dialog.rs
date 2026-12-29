@@ -846,6 +846,7 @@ impl RoleDialogView {
                             | CatalogScope::AdminObjects { .. }
                     )
             }
+            ConnectionEvent::SshHostKeyUnknown { .. } => false,
         };
         if !relevant {
             return;

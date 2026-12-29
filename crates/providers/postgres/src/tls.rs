@@ -25,10 +25,21 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 /// share the certificate-agnostic connector; the difference between them is the `SslMode` stored
 /// in the connection configuration (`Prefer` silently degrades to plaintext, `Require` fails).
 pub fn make_connector(mode: TlsMode) -> CoreResult<Option<MakeRustlsConnect>> {
+    make_connector_with_server_name(mode, None)
+}
+
+/// Builds a TLS connector that overrides the certificate hostname used for [`TlsMode::VerifyFull`].
+///
+/// Used when connecting to a loopback SSH tunnel (`127.0.0.1:<port>`) so certificate validation
+/// still checks the original remote hostname rather than `127.0.0.1`.
+pub fn make_connector_with_server_name(
+    mode: TlsMode,
+    server_name: Option<&str>,
+) -> CoreResult<Option<MakeRustlsConnect>> {
     match mode {
         TlsMode::Disable => Ok(None),
         TlsMode::Prefer | TlsMode::Require => Ok(Some(unverified_connector()?)),
-        TlsMode::VerifyFull => Ok(Some(verified_connector()?)),
+        TlsMode::VerifyFull => Ok(Some(verified_connector(server_name)?)),
     }
 }
 
@@ -47,7 +58,7 @@ fn unverified_connector() -> CoreResult<MakeRustlsConnect> {
 }
 
 /// Builds a connector that validates the server against the platform trust store and host name.
-fn verified_connector() -> CoreResult<MakeRustlsConnect> {
+fn verified_connector(server_name_override: Option<&str>) -> CoreResult<MakeRustlsConnect> {
     let native = rustls_native_certs::load_native_certs();
     for error in &native.errors {
         tracing::warn!("failed to load a platform root certificate: {error}");
@@ -65,15 +76,86 @@ fn verified_connector() -> CoreResult<MakeRustlsConnect> {
         tracing::warn!("ignored {ignored} unparsable platform root certificate(s)");
     }
 
-    let config = client_builder()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let config = if let Some(host) = server_name_override
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        let expected = ServerName::try_from(host.to_string()).map_err(|_| {
+            CoreError::InvalidProfile(format!("invalid TLS server name override: {host}"))
+        })?;
+        #[allow(deprecated)]
+        let provider: Arc<CryptoProvider> = Arc::new(rustls::crypto::ring::default_provider());
+        let inner =
+            rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|err| CoreError::Internal(format!("TLS verifier setup failed: {err}")))?;
+        client_builder()?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(ServerNameOverrideVerifier {
+                inner,
+                expected_name: expected,
+            }))
+            .with_no_client_auth()
+    } else {
+        client_builder()?
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    };
 
     tracing::debug!(
         "TLS enabled for PostgreSQL (rustls/ring, {added} platform root certificate(s), host name \
          verification on)"
     );
     Ok(MakeRustlsConnect::new(config))
+}
+
+/// Validates the server certificate chain normally, but substitutes the original remote hostname
+/// when the socket connects through a local loopback SSH tunnel (`127.0.0.1:<port>`).
+#[derive(Debug)]
+struct ServerNameOverrideVerifier {
+    inner: Arc<dyn ServerCertVerifier>,
+    expected_name: ServerName<'static>,
+}
+
+impl ServerCertVerifier for ServerNameOverrideVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            &self.expected_name,
+            ocsp_response,
+            now,
+        )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 
 /// Starts a rustls client configuration with the ring provider.

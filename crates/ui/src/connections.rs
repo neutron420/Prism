@@ -379,6 +379,13 @@ pub enum ConnectionEvent {
     StateChanged(Uuid),
     /// Part of a session's catalog was invalidated or reloaded.
     CatalogChanged(Uuid, CatalogScope),
+    /// An SSH bastion presented an unknown host key requiring explicit TOFU confirmation.
+    SshHostKeyUnknown {
+        /// Connection profile that attempted to open the tunnel.
+        connection_id: Uuid,
+        /// Presented host key details and SHA-256 fingerprint.
+        challenge: prism_tunnel::HostKeyChallenge,
+    },
 }
 
 /// Connection status of one session, as shown in the UI.
@@ -423,6 +430,8 @@ struct Session {
     generation: u64,
     catalog: Catalog,
     leases: usize,
+    /// Active SSH bastion tunnel backing the primary session, if any.
+    tunnel: Option<Arc<prism_tunnel::SshTunnel>>,
     /// Database the primary session connects to, once it was resolved from the profile.
     primary_database: Option<String>,
     /// Sessions of the databases other than [`Self::primary_database`], keyed by name.
@@ -434,6 +443,8 @@ struct Session {
 struct DbSession {
     state: SessionState,
     generation: u64,
+    /// Active SSH bastion tunnel backing this secondary session, if any.
+    tunnel: Option<Arc<prism_tunnel::SshTunnel>>,
 }
 
 impl Session {
@@ -798,13 +809,15 @@ impl ConnectionManager {
 
         let providers = AppServices::global(cx).providers.clone();
         let secrets = AppServices::global(cx).secrets.clone();
-        let attempt = runtime::spawn_io(
-            cx,
-            async move { providers.connect(&profile, secrets).await },
-        );
+        let attempt = runtime::spawn_io(cx, async move {
+            Ok(connect_with_optional_tunnel(providers, profile, secrets).await)
+        });
 
         cx.spawn(async move |this, cx| {
-            let result = attempt.await;
+            let result = match attempt.await {
+                Ok(outcome) => outcome,
+                Err(err) => Err(ConnectFailure::Other(err.to_string())),
+            };
             let _ = this.update(cx, |this, cx| {
                 this.finish_connect(id, generation, result, cx)
             });
@@ -885,13 +898,15 @@ impl ConnectionManager {
 
         let providers = AppServices::global(cx).providers.clone();
         let secrets = AppServices::global(cx).secrets.clone();
-        let attempt = runtime::spawn_io(
-            cx,
-            async move { providers.connect(&profile, secrets).await },
-        );
+        let attempt = runtime::spawn_io(cx, async move {
+            Ok(connect_with_optional_tunnel(providers, profile, secrets).await)
+        });
 
         cx.spawn(async move |this, cx| {
-            let result = attempt.await;
+            let result = match attempt.await {
+                Ok(outcome) => outcome,
+                Err(err) => Err(ConnectFailure::Other(err.to_string())),
+            };
             let _ = this.update(cx, |this, cx| {
                 this.finish_database_connect(id, &database, generation, result, cx)
             });
@@ -905,7 +920,7 @@ impl ConnectionManager {
         id: Uuid,
         database: &str,
         generation: u64,
-        result: CoreResult<Arc<dyn ConnectionProvider>>,
+        result: ConnectOutcome,
         cx: &mut Context<Self>,
     ) {
         // The attempt is only current while the secondary session still connects for exactly the
@@ -923,8 +938,11 @@ impl ConnectionManager {
             });
 
         match result {
-            Ok(connection) => {
+            Ok((connection, tunnel)) => {
                 if !is_current {
+                    if let Some(tunnel) = tunnel {
+                        tunnel.close();
+                    }
                     Self::release_connection(connection, cx).detach();
                     return;
                 }
@@ -934,21 +952,29 @@ impl ConnectionManager {
                     .get_mut(&id)
                     .and_then(|session| session.db_sessions.get_mut(database))
                 {
+                    db_session.tunnel = tunnel;
                     db_session.state = SessionState::Ready { connection, sql };
                 }
                 cx.emit(ConnectionEvent::StateChanged(id));
                 cx.notify();
             }
-            Err(err) => {
+            Err(failure) => {
                 if !is_current {
                     return;
                 }
+                let message = failure.to_string();
                 if let Some(db_session) = self
                     .sessions
                     .get_mut(&id)
                     .and_then(|session| session.db_sessions.get_mut(database))
                 {
-                    db_session.state = SessionState::Failed(err.to_string());
+                    db_session.state = SessionState::Failed(message);
+                }
+                if let ConnectFailure::HostKeyUnknown(challenge) = failure {
+                    cx.emit(ConnectionEvent::SshHostKeyUnknown {
+                        connection_id: id,
+                        challenge,
+                    });
                 }
                 cx.emit(ConnectionEvent::StateChanged(id));
                 cx.notify();
@@ -1970,9 +1996,16 @@ impl ConnectionManager {
         session.catalog.supports_documents = false;
         session.catalog.admin_kinds = &[];
         let mut tasks = Vec::new();
+        let primary_tunnel = session.tunnel.take();
         let state = std::mem::replace(&mut session.state, SessionState::Idle);
         if let SessionState::Ready { connection, .. } = state {
-            tasks.push(Self::release_connection(connection, cx));
+            tasks.push(Self::release_connection_with_tunnel(
+                connection,
+                primary_tunnel,
+                cx,
+            ));
+        } else if let Some(tunnel) = primary_tunnel {
+            tunnel.close();
         }
         // Dropping the secondary sessions makes every in-flight `finish_database_connect` stale,
         // so a late connection is released instead of being installed.
@@ -1982,7 +2015,13 @@ impl ConnectionManager {
             .map(|(_, db_session)| db_session)
         {
             if let SessionState::Ready { connection, .. } = db_session.state {
-                tasks.push(Self::release_connection(connection, cx));
+                tasks.push(Self::release_connection_with_tunnel(
+                    connection,
+                    db_session.tunnel,
+                    cx,
+                ));
+            } else if let Some(tunnel) = db_session.tunnel {
+                tunnel.close();
             }
         }
         cx.emit(ConnectionEvent::StateChanged(id));
@@ -2068,7 +2107,7 @@ impl ConnectionManager {
         &mut self,
         id: Uuid,
         generation: u64,
-        result: CoreResult<Arc<dyn ConnectionProvider>>,
+        result: ConnectOutcome,
         cx: &mut Context<Self>,
     ) {
         // The attempt is only current while the session is still connecting for exactly the same
@@ -2082,8 +2121,11 @@ impl ConnectionManager {
         });
 
         match result {
-            Ok(connection) => {
+            Ok((connection, tunnel)) => {
                 if !is_current {
+                    if let Some(tunnel) = tunnel {
+                        tunnel.close();
+                    }
                     Self::release_connection(connection, cx).detach();
                     return;
                 }
@@ -2095,6 +2137,7 @@ impl ConnectionManager {
                     .as_sql_admin()
                     .map_or(&[], |admin| admin.admin_object_kinds());
                 if let Some(session) = self.sessions.get_mut(&id) {
+                    session.tunnel = tunnel;
                     session.catalog.supports_resources = supports_resources;
                     session.catalog.supports_documents = supports_documents;
                     session.catalog.admin_kinds = admin_kinds;
@@ -2103,12 +2146,19 @@ impl ConnectionManager {
                 cx.emit(ConnectionEvent::StateChanged(id));
                 cx.notify();
             }
-            Err(err) => {
+            Err(failure) => {
                 if !is_current {
                     return;
                 }
+                let message = failure.to_string();
                 if let Some(session) = self.sessions.get_mut(&id) {
-                    session.state = SessionState::Failed(err.to_string());
+                    session.state = SessionState::Failed(message);
+                }
+                if let ConnectFailure::HostKeyUnknown(challenge) = failure {
+                    cx.emit(ConnectionEvent::SshHostKeyUnknown {
+                        connection_id: id,
+                        challenge,
+                    });
                 }
                 cx.emit(ConnectionEvent::StateChanged(id));
                 cx.notify();
@@ -2121,7 +2171,22 @@ impl ConnectionManager {
         connection: Arc<dyn ConnectionProvider>,
         cx: &App,
     ) -> Task<CoreResult<()>> {
-        runtime::spawn_io(cx, async move { connection.disconnect().await })
+        Self::release_connection_with_tunnel(connection, None, cx)
+    }
+
+    /// Disconnects a provider and then shuts down its SSH bastion tunnel, if any.
+    fn release_connection_with_tunnel(
+        connection: Arc<dyn ConnectionProvider>,
+        tunnel: Option<Arc<prism_tunnel::SshTunnel>>,
+        cx: &App,
+    ) -> Task<CoreResult<()>> {
+        runtime::spawn_io(cx, async move {
+            let result = connection.disconnect().await;
+            if let Some(tunnel) = tunnel {
+                tunnel.close();
+            }
+            result
+        })
     }
 }
 
@@ -2170,6 +2235,105 @@ pub fn resolved_primary_database(
         return Some(database.to_string());
     }
     databases.and_then(|databases| databases.first()).cloned()
+}
+
+type ConnectOutcome = Result<
+    (
+        Arc<dyn ConnectionProvider>,
+        Option<Arc<prism_tunnel::SshTunnel>>,
+    ),
+    ConnectFailure,
+>;
+
+enum ConnectFailure {
+    HostKeyUnknown(prism_tunnel::HostKeyChallenge),
+    Other(String),
+}
+
+impl std::fmt::Display for ConnectFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HostKeyUnknown(challenge) => write!(
+                f,
+                "Unknown SSH host key for {}:{} ({}). Trust it to continue.",
+                challenge.host, challenge.port, challenge.fingerprint
+            ),
+            Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+async fn connect_with_optional_tunnel(
+    providers: Arc<prism_core::ProviderRegistry>,
+    mut profile: ConnectionProfile,
+    secrets: Arc<dyn prism_core::SecretStore>,
+) -> ConnectOutcome {
+    let Some(ssh_config) = profile.ssh_tunnel.clone() else {
+        return providers
+            .connect(&profile, secrets)
+            .await
+            .map(|connection| (connection, None))
+            .map_err(|err| ConnectFailure::Other(err.to_string()));
+    };
+
+    let target_host = profile.host.trim().to_string();
+    let target_port = profile
+        .port
+        .or_else(|| profile.kind.default_port())
+        .unwrap_or(0);
+    let credentials = match &ssh_config.auth {
+        prism_core::SshAuthMethod::Password { secret_key } => {
+            let password = secrets
+                .get(secret_key)
+                .map_err(|err| ConnectFailure::Other(err.to_string()))?
+                .ok_or_else(|| {
+                    ConnectFailure::Other("SSH bastion password is missing from keyring".into())
+                })?;
+            prism_tunnel::SshCredentials::Password(password)
+        }
+        prism_core::SshAuthMethod::PrivateKey { passphrase_key, .. } => {
+            let passphrase = match passphrase_key {
+                Some(key) => secrets
+                    .get(key)
+                    .map_err(|err| ConnectFailure::Other(err.to_string()))?,
+                None => None,
+            };
+            prism_tunnel::SshCredentials::KeyPassphrase(passphrase)
+        }
+    };
+
+    let known_hosts = Arc::new(
+        prism_tunnel::KnownHostsStore::open_default()
+            .map_err(|err| ConnectFailure::Other(err.to_string()))?,
+    );
+    let tunnel = match prism_tunnel::open_tunnel(
+        &ssh_config,
+        credentials,
+        &target_host,
+        target_port,
+        known_hosts,
+    )
+    .await
+    {
+        Ok(tunnel) => Arc::new(tunnel),
+        Err(prism_tunnel::TunnelError::HostKeyUnknown(challenge)) => {
+            return Err(ConnectFailure::HostKeyUnknown(challenge));
+        }
+        Err(err) => return Err(ConnectFailure::Other(err.to_string())),
+    };
+
+    // Rewrite only the transient in-memory profile clone; preserve original hostname for TLS SNI.
+    profile.host = "127.0.0.1".to_string();
+    profile.port = Some(tunnel.local_addr().port());
+    profile.tls_server_name = Some(target_host);
+
+    match providers.connect(&profile, secrets).await {
+        Ok(connection) => Ok((connection, Some(tunnel))),
+        Err(err) => {
+            tunnel.close();
+            Err(ConnectFailure::Other(err.to_string()))
+        }
+    }
 }
 
 /// The database a provider opens when the profile does not name one.

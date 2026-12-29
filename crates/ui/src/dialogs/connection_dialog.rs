@@ -122,6 +122,22 @@ pub struct ConnectionFormData {
     pub visible_databases: Option<Vec<String>>,
     /// Optional accent color chosen for the connection.
     pub color: Option<ConnectionColor>,
+    /// Whether to route this connection through an SSH bastion tunnel.
+    pub ssh_enabled: bool,
+    /// SSH bastion host name or IP address.
+    pub ssh_host: String,
+    /// SSH bastion port (defaults to `22`).
+    pub ssh_port: String,
+    /// SSH bastion login username.
+    pub ssh_username: String,
+    /// Whether to authenticate with a private key file instead of a password.
+    pub ssh_use_key: bool,
+    /// Filesystem path to the SSH private key file.
+    pub ssh_key_path: String,
+    /// New SSH password or private key passphrase (empty keeps the existing keyring value).
+    pub ssh_secret: String,
+    /// Existing keyring key for the SSH password or passphrase, if any.
+    pub existing_ssh_secret_key: Option<SecretKey>,
 }
 
 impl Default for ConnectionFormData {
@@ -160,6 +176,14 @@ impl ConnectionFormData {
             tags: Vec::new(),
             visible_databases: None,
             color: None,
+            ssh_enabled: false,
+            ssh_host: String::new(),
+            ssh_port: "22".to_string(),
+            ssh_username: String::new(),
+            ssh_use_key: true,
+            ssh_key_path: String::new(),
+            ssh_secret: String::new(),
+            existing_ssh_secret_key: None,
         }
     }
 
@@ -188,6 +212,41 @@ impl ConnectionFormData {
             AuthMethod::Credentials { username, .. } => {
                 (username.clone(), String::new(), String::new())
             }
+        };
+
+        let (
+            ssh_enabled,
+            ssh_host,
+            ssh_port,
+            ssh_username,
+            ssh_use_key,
+            ssh_key_path,
+            existing_ssh_secret_key,
+        ) = match &profile.ssh_tunnel {
+            Some(tunnel) => {
+                let (use_key, key_path) = match &tunnel.auth {
+                    prism_core::SshAuthMethod::Password { .. } => (false, String::new()),
+                    prism_core::SshAuthMethod::PrivateKey { path, .. } => (true, path.clone()),
+                };
+                (
+                    true,
+                    tunnel.host.clone(),
+                    tunnel.port.to_string(),
+                    tunnel.username.clone(),
+                    use_key,
+                    key_path,
+                    tunnel.secret_key().cloned(),
+                )
+            }
+            None => (
+                false,
+                String::new(),
+                "22".to_string(),
+                String::new(),
+                true,
+                String::new(),
+                None,
+            ),
         };
 
         Self {
@@ -220,6 +279,14 @@ impl ConnectionFormData {
             tags: profile.tags.clone(),
             visible_databases: profile.visible_databases.clone(),
             color: profile.color,
+            ssh_enabled,
+            ssh_host,
+            ssh_port,
+            ssh_username,
+            ssh_use_key,
+            ssh_key_path,
+            ssh_secret: String::new(),
+            existing_ssh_secret_key,
         }
     }
 
@@ -415,6 +482,76 @@ impl ConnectionFormData {
             _ => None,
         };
 
+        let ssh_tunnel = if self.ssh_enabled && self.kind != ServiceKind::Sqlite {
+            let ssh_host = self.ssh_host.trim();
+            let ssh_user = self.ssh_username.trim();
+            let ssh_port = match self.ssh_port.trim() {
+                "" => 22u16,
+                raw => match raw.parse::<u16>() {
+                    Ok(port) if port > 0 => port,
+                    _ => {
+                        errors.push(FieldError::new(
+                            FormField::Profile,
+                            "SSH port must be a number between 1 and 65535.",
+                        ));
+                        22
+                    }
+                },
+            };
+            if ssh_host.is_empty() || ssh_user.is_empty() {
+                errors.push(FieldError::new(
+                    FormField::Profile,
+                    "SSH bastion host and username are required.",
+                ));
+            }
+            let auth = if self.ssh_use_key {
+                if self.ssh_key_path.trim().is_empty() {
+                    errors.push(FieldError::new(
+                        FormField::Profile,
+                        "SSH private key path is required.",
+                    ));
+                }
+                let passphrase_key = if !self.ssh_secret.is_empty()
+                    || matches!(
+                        self.existing_ssh_secret_key.as_ref().map(SecretKey::as_str),
+                        Some(name) if name.starts_with("ssh_passphrase:")
+                    ) {
+                    Some(SecretKey::for_ssh_passphrase(self.id))
+                } else {
+                    None
+                };
+                prism_core::SshAuthMethod::PrivateKey {
+                    path: self.ssh_key_path.trim().to_string(),
+                    passphrase_key,
+                }
+            } else {
+                let has_existing_pw = matches!(
+                    self.existing_ssh_secret_key.as_ref().map(SecretKey::as_str),
+                    Some(name) if name.starts_with("ssh_password:")
+                );
+                if !has_existing_pw && self.ssh_secret.is_empty() {
+                    errors.push(FieldError::new(
+                        FormField::Profile,
+                        "SSH password is required.",
+                    ));
+                }
+                prism_core::SshAuthMethod::Password {
+                    secret_key: SecretKey::for_ssh_password(self.id),
+                }
+            };
+            if !errors.is_empty() {
+                return Err(errors);
+            }
+            Some(prism_core::SshTunnelConfig {
+                host: ssh_host.to_string(),
+                port: ssh_port,
+                username: ssh_user.to_string(),
+                auth,
+            })
+        } else {
+            None
+        };
+
         let profile = ConnectionProfile {
             id: self.id,
             name: name.to_string(),
@@ -430,6 +567,8 @@ impl ConnectionFormData {
             tags: self.tags.clone(),
             visible_databases: self.visible_databases.clone(),
             color: self.color,
+            ssh_tunnel,
+            tls_server_name: None,
         };
 
         if let Err(err) = profile.validate() {
@@ -441,6 +580,19 @@ impl ConnectionFormData {
             .filter(|secret| !secret.is_empty());
 
         Ok((profile, new_secret))
+    }
+
+    /// Newly entered SSH tunnel password or passphrase to persist in `SecretStore`.
+    pub fn ssh_tunnel_secret(&self) -> Option<(SecretKey, String)> {
+        if !self.ssh_enabled || self.kind == ServiceKind::Sqlite || self.ssh_secret.is_empty() {
+            return None;
+        }
+        let key = if self.ssh_use_key {
+            SecretKey::for_ssh_passphrase(self.id)
+        } else {
+            SecretKey::for_ssh_password(self.id)
+        };
+        Some((key, self.ssh_secret.clone()))
     }
 }
 
@@ -463,6 +615,11 @@ struct ConnectionInputs {
     secret: Entity<InputState>,
     kubeconfig_path: Entity<InputState>,
     kube_context: Entity<InputState>,
+    ssh_host: Entity<InputState>,
+    ssh_port: Entity<InputState>,
+    ssh_username: Entity<InputState>,
+    ssh_key_path: Entity<InputState>,
+    ssh_secret: Entity<InputState>,
 }
 
 impl ConnectionInputs {
@@ -532,6 +689,31 @@ impl ConnectionInputs {
                 InputState::new(window, cx)
                     .placeholder("Context name")
                     .default_value(form.kube_context.clone())
+            }),
+            ssh_host: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("bastion.example.com")
+                    .default_value(form.ssh_host.clone())
+            }),
+            ssh_port: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("22")
+                    .default_value(form.ssh_port.clone())
+            }),
+            ssh_username: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("SSH username")
+                    .default_value(form.ssh_username.clone())
+            }),
+            ssh_key_path: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("~/.ssh/id_ed25519")
+                    .default_value(form.ssh_key_path.clone())
+            }),
+            ssh_secret: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Password or key passphrase")
+                    .masked(true)
             }),
         }
     }
@@ -712,6 +894,8 @@ impl ConnectionDialogView {
             tags: self.form.tags.clone(),
             visible_databases: self.form.visible_databases.clone(),
             color: self.form.color,
+            ssh_tunnel: None,
+            tls_server_name: None,
         };
 
         self.suggestions_task = Some(cx.spawn(async move |this, cx| {
@@ -785,6 +969,11 @@ impl ConnectionDialogView {
         self.form.secret = self.inputs.secret.read(cx).value().to_string();
         self.form.kubeconfig_path = self.inputs.kubeconfig_path.read(cx).value().to_string();
         self.form.kube_context = self.inputs.kube_context.read(cx).value().to_string();
+        self.form.ssh_host = self.inputs.ssh_host.read(cx).value().to_string();
+        self.form.ssh_port = self.inputs.ssh_port.read(cx).value().to_string();
+        self.form.ssh_username = self.inputs.ssh_username.read(cx).value().to_string();
+        self.form.ssh_key_path = self.inputs.ssh_key_path.read(cx).value().to_string();
+        self.form.ssh_secret = self.inputs.ssh_secret.read(cx).value().to_string();
     }
 
     fn select_environment(&mut self, environment: Environment, cx: &mut Context<Self>) {
@@ -820,6 +1009,24 @@ impl ConnectionDialogView {
                 return;
             }
         };
+
+        let ssh_secret = self.form.ssh_tunnel_secret();
+        let old_ssh_key = if profile.ssh_tunnel.is_none() {
+            self.form.existing_ssh_secret_key.clone()
+        } else {
+            None
+        };
+        let secrets = self.secrets.clone();
+        if let Some((key, value)) = ssh_secret
+            && let Err(err) = secrets.set(&key, &value)
+        {
+            self.save_error = Some(format!("Could not store SSH secret: {err}"));
+            cx.notify();
+            return;
+        }
+        if let Some(old_key) = old_ssh_key {
+            let _ = secrets.delete(&old_key);
+        }
 
         self.errors.clear();
         self.saving = true;
@@ -1565,6 +1772,114 @@ impl Render for ConnectionDialogView {
         }
         let auth_card = section_card("AUTHENTICATION & SAFETY", auth_children, cx);
 
+        let ssh_card = (kind != ServiceKind::Sqlite).then(|| {
+            let ssh_enabled = self.form.ssh_enabled;
+            let ssh_use_key = self.form.ssh_use_key;
+            let mut ssh_children = vec![
+                Checkbox::new("connection-ssh-enabled")
+                    .checked(ssh_enabled)
+                    .label("Connect via SSH bastion tunnel")
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        this.form.ssh_enabled = *checked;
+                        this.clear_field_error(FormField::Profile, cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ];
+            if ssh_enabled {
+                ssh_children.push(
+                    h_flex()
+                        .gap_3()
+                        .w_full()
+                        .min_w_0()
+                        .child(div().flex_1().min_w_0().child(labeled(
+                            "Bastion Host",
+                            Input::new(&self.inputs.ssh_host).w_full(),
+                            None,
+                            cx,
+                        )))
+                        .child(div().w(px(100.)).flex_shrink_0().child(labeled(
+                            "Port",
+                            Input::new(&self.inputs.ssh_port).w_full(),
+                            None,
+                            cx,
+                        )))
+                        .into_any_element(),
+                );
+                ssh_children.push(
+                    labeled(
+                        "SSH Username",
+                        Input::new(&self.inputs.ssh_username).w_full(),
+                        None,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+                ssh_children.push(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("ssh-auth-key")
+                                .label("Private Key")
+                                .small()
+                                .when(ssh_use_key, |btn| btn.primary())
+                                .when(!ssh_use_key, |btn| btn.outline())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.form.ssh_use_key = true;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("ssh-auth-password")
+                                .label("Password")
+                                .small()
+                                .when(!ssh_use_key, |btn| btn.primary())
+                                .when(ssh_use_key, |btn| btn.outline())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.form.ssh_use_key = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                );
+                if ssh_use_key {
+                    ssh_children.push(
+                        labeled(
+                            "Private Key Path",
+                            Input::new(&self.inputs.ssh_key_path).w_full(),
+                            None,
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
+                }
+                ssh_children.push(
+                    labeled(
+                        if ssh_use_key {
+                            "Key Passphrase (optional)"
+                        } else {
+                            "SSH Password"
+                        },
+                        Input::new(&self.inputs.ssh_secret).w_full().mask_toggle(),
+                        None,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+                ssh_children.push(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            "Secrets stay in the OS keyring. Host keys are verified against \
+                             known_hosts (TOFU prompt on first connect; hard-fail on mismatch).",
+                        )
+                        .into_any_element(),
+                );
+            }
+            section_card("SSH TUNNEL", ssh_children, cx)
+        });
+
         v_flex()
             .id("connection-dialog")
             .debug_selector(|| "connection-dialog".to_string())
@@ -1589,6 +1904,7 @@ impl Render for ConnectionDialogView {
             })
             .child(general_card)
             .child(server_card)
+            .when_some(ssh_card, |this, card| this.child(card))
             .child(auth_card)
     }
 }
