@@ -121,6 +121,8 @@ fn main() {
     providers.register(Arc::new(prism_provider_minio::MinioProviderFactory));
     providers.register(Arc::new(prism_provider_jenkins::JenkinsProviderFactory));
     providers.register(Arc::new(prism_provider_mongodb::MongoDbFactory));
+    providers.register(Arc::new(prism_provider_sqlite::SqliteProviderFactory));
+    providers.register(Arc::new(prism_provider_mysql::MySqlProviderFactory));
     if demo {
         // Registered last so the in-process factories replace the real ones for the demo run.
         providers.register(Arc::new(demo::DemoPostgresFactory::default()));

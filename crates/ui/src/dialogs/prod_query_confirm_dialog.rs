@@ -164,6 +164,29 @@ fn tokenize_statements(sql: &str, dialect: Dialect) -> Vec<Vec<String>> {
                 }
                 current.push(' ');
             }
+            '`' if dialect == Dialect::MySql => {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '`' {
+                        if chars.get(i + 1) == Some(&'`') {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                current.push(' ');
+            }
+            '#' if dialect == Dialect::MySql => {
+                i += 1;
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                current.push(' ');
+            }
             '$' if dialect == Dialect::Postgres => {
                 if let Some((delimiter, rest_start)) = dollar_quote_delimiter(&chars, i) {
                     let mut cursor = rest_start;

@@ -178,8 +178,9 @@ fn qualified_name(schema: &str, name: &str) -> String {
 /// Builds a dialect-quoted `schema.name` target that preserves mixed case and spaces.
 fn quoted_target(schema: &str, name: &str, dialect: Dialect) -> String {
     let quote = |part: &str| match dialect {
-        Dialect::Postgres => quote_ident(part),
+        Dialect::Postgres | Dialect::Sqlite => quote_ident(part),
         Dialect::TSql => quote_tsql_ident(part),
+        Dialect::MySql => prism_core::quote_mysql_ident(part),
     };
     let schema = schema.trim();
     if schema.is_empty() {

@@ -1569,6 +1569,8 @@ impl ConnectionManager {
             .map(|profile| profile.kind)
         {
             Some(ServiceKind::Mssql) => Dialect::TSql,
+            Some(ServiceKind::Sqlite) => Dialect::Sqlite,
+            Some(ServiceKind::MySql) => Dialect::MySql,
             _ => Dialect::Postgres,
         };
         let quoted = crate::panels::sql_panel::quote_object_parts(
@@ -2175,7 +2177,9 @@ fn implicit_default_database(kind: ServiceKind) -> Option<&'static str> {
     match kind {
         ServiceKind::Postgres => Some("postgres"),
         ServiceKind::Mssql => Some("master"),
-        ServiceKind::Kubernetes
+        ServiceKind::Sqlite => Some("main"),
+        ServiceKind::MySql
+        | ServiceKind::Kubernetes
         | ServiceKind::Redis
         | ServiceKind::RabbitMq
         | ServiceKind::Minio

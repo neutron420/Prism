@@ -174,6 +174,7 @@ impl ConnectionFormData {
     pub fn from_profile(profile: &ConnectionProfile) -> Self {
         let (username, kubeconfig_path, kube_context) = match &profile.auth {
             AuthMethod::WindowsAuth => (String::new(), String::new(), String::new()),
+            AuthMethod::LocalFile { .. } => (String::new(), String::new(), String::new()),
             AuthMethod::Kubeconfig { path, context } => (
                 String::new(),
                 path.clone().unwrap_or_default(),
@@ -301,9 +302,21 @@ impl ConnectionFormData {
         }
 
         let uses_kubeconfig = self.auth_kind == AuthKind::Kubeconfig;
+        let uses_local_file = self.auth_kind == AuthKind::LocalFile;
         let host = self.host.trim();
         if !uses_kubeconfig && host.is_empty() {
-            errors.push(FieldError::new(FormField::Host, "Host is required."));
+            let message = if uses_local_file {
+                "Database file path is required."
+            } else {
+                "Host is required."
+            };
+            errors.push(FieldError::new(FormField::Host, message));
+        }
+        if uses_local_file && host.contains('\0') {
+            errors.push(FieldError::new(
+                FormField::Host,
+                "Database file path must not contain NUL bytes.",
+            ));
         }
 
         let port = if self.kind == ServiceKind::MongoDb && mongo_uri::is_mongo_uri(host) {
@@ -370,6 +383,9 @@ impl ConnectionFormData {
 
         let auth = match self.auth_kind {
             AuthKind::WindowsAuth => AuthMethod::WindowsAuth,
+            AuthKind::LocalFile => AuthMethod::LocalFile {
+                path: host.to_string(),
+            },
             AuthKind::Kubeconfig => AuthMethod::Kubeconfig {
                 path: non_empty(&self.kubeconfig_path),
                 context: self.kube_context.trim().to_string(),
@@ -386,9 +402,10 @@ impl ConnectionFormData {
 
         let database = match self.kind {
             // SQL and document services store the database to open on.
-            ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::MongoDb => {
-                non_empty(&self.database)
-            }
+            ServiceKind::Postgres
+            | ServiceKind::Mssql
+            | ServiceKind::MySql
+            | ServiceKind::MongoDb => non_empty(&self.database),
             // Kubernetes reuses the field as the default namespace.
             ServiceKind::Kubernetes => non_empty(&self.database),
             _ => None,
@@ -1025,6 +1042,8 @@ fn service_subtitle(kind: ServiceKind) -> &'static str {
     match kind {
         ServiceKind::Postgres => "PostgreSQL · Relational Database",
         ServiceKind::Mssql => "MSSQL · Relational Database",
+        ServiceKind::Sqlite => "SQLite · Local Database File",
+        ServiceKind::MySql => "MySQL / MariaDB · Relational Database",
         ServiceKind::MongoDb => "MongoDB · Document Store",
         ServiceKind::Redis => "Redis · Key-Value Store",
         ServiceKind::RabbitMq => "RabbitMQ · Message Broker",
@@ -1267,6 +1286,11 @@ impl Render for ConnectionDialogView {
                 .text_color(theme.muted_foreground)
                 .child("Uses the signed-in Windows account.")
                 .into_any_element(),
+            AuthKind::LocalFile => div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("Opens a local SQLite file directly (use :memory: for an in-memory DB). Read-only mode opens with SQLITE_OPEN_READ_ONLY.")
+                .into_any_element(),
         };
 
         let general_card = section_card(
@@ -1308,31 +1332,34 @@ impl Render for ConnectionDialogView {
                 .w_full()
                 .min_w_0()
                 .child(div().flex_1().min_w_0().child(labeled(
-                    if kind == ServiceKind::Kubernetes {
-                        "API server URL"
-                    } else {
-                        "Host"
+                    match kind {
+                        ServiceKind::Kubernetes => "API server URL",
+                        ServiceKind::Sqlite => "Database file path",
+                        _ => "Host",
                     },
                     Input::new(&self.inputs.host).w_full(),
                     self.error_for(FormField::Host),
                     cx,
                 )))
-                .when(kind != ServiceKind::Kubernetes, |this| {
-                    this.child(
-                        div()
-                            .w(px(120.))
-                            .flex_shrink_0()
-                            .when(mongo_uri_mode, |this| this.opacity(0.55))
-                            .child(labeled(
-                                "Port",
-                                Input::new(&self.inputs.port)
-                                    .w_full()
-                                    .disabled(mongo_uri_mode),
-                                self.error_for(FormField::Port),
-                                cx,
-                            )),
-                    )
-                })
+                .when(
+                    !matches!(kind, ServiceKind::Kubernetes | ServiceKind::Sqlite),
+                    |this| {
+                        this.child(
+                            div()
+                                .w(px(120.))
+                                .flex_shrink_0()
+                                .when(mongo_uri_mode, |this| this.opacity(0.55))
+                                .child(labeled(
+                                    "Port",
+                                    Input::new(&self.inputs.port)
+                                        .w_full()
+                                        .disabled(mongo_uri_mode),
+                                    self.error_for(FormField::Port),
+                                    cx,
+                                )),
+                        )
+                    },
+                )
                 .into_any_element(),
         ];
 
@@ -1366,11 +1393,17 @@ impl Render for ConnectionDialogView {
                     )))
                     .into_any_element(),
             ),
-            ServiceKind::Postgres | ServiceKind::Mssql => {
-                let db_hint = if kind == ServiceKind::Postgres {
-                    "Defaults to \"postgres\". Specify a database if your role cannot connect to \"postgres\"."
-                } else {
-                    "Defaults to your login's default database. Specify a database if your account cannot open it."
+            ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::MySql => {
+                let db_hint = match kind {
+                    ServiceKind::Postgres => {
+                        "Defaults to \"postgres\". Specify a database if your role cannot connect to \"postgres\"."
+                    }
+                    ServiceKind::MySql => {
+                        "Optional default database/schema for this MySQL or MariaDB connection."
+                    }
+                    _ => {
+                        "Defaults to your login's default database. Specify a database if your account cannot open it."
+                    }
                 };
                 server_children.push(
                     v_flex()
@@ -1795,10 +1828,12 @@ mod tests {
             let expected_auth = match kind {
                 ServiceKind::Postgres
                 | ServiceKind::Mssql
+                | ServiceKind::MySql
                 | ServiceKind::Redis
                 | ServiceKind::RabbitMq
                 | ServiceKind::Minio
                 | ServiceKind::MongoDb => AuthKind::Credentials,
+                ServiceKind::Sqlite => AuthKind::LocalFile,
                 ServiceKind::Kubernetes => AuthKind::Kubeconfig,
                 ServiceKind::Jenkins => AuthKind::ApiToken,
             };

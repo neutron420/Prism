@@ -25,6 +25,8 @@ pub const SERVICE_GROUPS: [(&str, &[ServiceKind]); 3] = [
             ServiceKind::Postgres,
             ServiceKind::Mssql,
             ServiceKind::MongoDb,
+            ServiceKind::MySql,
+            ServiceKind::Sqlite,
         ],
     ),
     (
@@ -133,7 +135,9 @@ mod tests {
             &[
                 ServiceKind::Postgres,
                 ServiceKind::Mssql,
-                ServiceKind::MongoDb
+                ServiceKind::MongoDb,
+                ServiceKind::MySql,
+                ServiceKind::Sqlite
             ]
         );
         assert_eq!(

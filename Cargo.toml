@@ -15,6 +15,8 @@ members = [
     "crates/providers/minio",
     "crates/providers/jenkins",
     "crates/providers/mongodb",
+    "crates/providers/sqlite",
+    "crates/providers/mysql",
 ]
 
 [workspace.package]
@@ -38,6 +40,8 @@ prism-provider-rabbitmq = { path = "crates/providers/rabbitmq" }
 prism-provider-minio = { path = "crates/providers/minio" }
 prism-provider-jenkins = { path = "crates/providers/jenkins" }
 prism-provider-mongodb = { path = "crates/providers/mongodb" }
+prism-provider-sqlite = { path = "crates/providers/sqlite" }
+prism-provider-mysql = { path = "crates/providers/mysql" }
 gpui-kit = "1.0"
 gpui-component = { version = "1.0.0", default-features = false }
 hayro = "0.10"

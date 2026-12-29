@@ -24,6 +24,8 @@ prism-provider-rabbitmq.workspace = true
 prism-provider-minio.workspace = true
 prism-provider-jenkins.workspace = true
 prism-provider-mongodb.workspace = true
+prism-provider-sqlite.workspace = true
+prism-provider-mysql.workspace = true
 gpui-kit.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }

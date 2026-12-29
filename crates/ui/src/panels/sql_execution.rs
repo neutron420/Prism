@@ -289,6 +289,8 @@ fn skip_non_code(bytes: &[u8], index: usize, end: usize, dialect: SqlDialect) ->
     match bytes[index] {
         b'\'' => Some(skip_quoted(bytes, index, end, b'\'')),
         b'"' => Some(skip_quoted(bytes, index, end, b'"')),
+        b'`' if dialect == SqlDialect::MySql => Some(skip_quoted(bytes, index, end, b'`')),
+        b'#' if dialect == SqlDialect::MySql => Some(skip_line_comment(bytes, index, end)),
         b'[' if dialect == SqlDialect::TSql => Some(skip_bracket_identifier(bytes, index, end)),
         b'$' if dialect == SqlDialect::Postgres => skip_dollar_quoted(bytes, index, end),
         b'-' if index + 1 < end && bytes[index + 1] == b'-' => {

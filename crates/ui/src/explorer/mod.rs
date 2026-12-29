@@ -315,7 +315,10 @@ impl ObjectExplorer {
             .read(cx)
             .profile(connection_id)
             .map(|profile| profile.kind)?;
-        if !matches!(kind, ServiceKind::Postgres | ServiceKind::Mssql) {
+        if !matches!(
+            kind,
+            ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::Sqlite | ServiceKind::MySql
+        ) {
             return None;
         }
         AppServices::global(cx)

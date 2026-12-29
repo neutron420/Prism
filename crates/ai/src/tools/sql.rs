@@ -211,10 +211,11 @@ fn column_search_sql(dialect: Dialect, terms: &[String]) -> String {
         .map(|term| {
             let literal = escape_like_literal(term, dialect);
             match dialect {
-                Dialect::Postgres => format!(
+                Dialect::Postgres | Dialect::MySql => format!(
                     "(lower(table_name) LIKE '%{literal}%' ESCAPE '!' OR \
                      lower(column_name) LIKE '%{literal}%' ESCAPE '!')"
                 ),
+                Dialect::Sqlite => format!("lower(name) LIKE '%{literal}%' ESCAPE '!'"),
                 Dialect::TSql => format!(
                     "(LOWER(TABLE_NAME) LIKE N'%{literal}%' ESCAPE '!' OR \
                      LOWER(COLUMN_NAME) LIKE N'%{literal}%' ESCAPE '!')"
@@ -224,12 +225,19 @@ fn column_search_sql(dialect: Dialect, terms: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(" OR ");
     match dialect {
-        Dialect::Postgres => format!(
+        Dialect::Postgres | Dialect::MySql => format!(
             "SELECT table_schema, table_name, column_name, data_type \
              FROM information_schema.columns \
-             WHERE lower(table_schema) NOT IN ('pg_catalog', 'information_schema', 'sys') \
+             WHERE lower(table_schema) NOT IN ('pg_catalog', 'information_schema', 'sys', 'mysql', 'performance_schema') \
              AND ({conditions}) \
              ORDER BY table_schema, table_name, ordinal_position LIMIT 200"
+        ),
+        Dialect::Sqlite => format!(
+            "SELECT 'main' AS table_schema, name AS table_name, '' AS column_name, type AS data_type \
+             FROM sqlite_master \
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
+             AND ({conditions}) \
+             ORDER BY name LIMIT 200"
         ),
         Dialect::TSql => format!(
             "SELECT TOP (200) TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE \
@@ -622,6 +630,14 @@ fn safe_activity_sql(dialect: Dialect) -> &'static str {
              WHERE r.session_id <> @@SPID \
              ORDER BY r.start_time"
         }
+        Dialect::MySql => {
+            "SELECT id, db, command, time, state \
+             FROM information_schema.processlist \
+             WHERE id <> CONNECTION_ID() \
+             ORDER BY time DESC \
+             LIMIT 50"
+        }
+        Dialect::Sqlite => "SELECT 'SQLite has no server activity view' AS note LIMIT 1",
     }
 }
 
@@ -649,6 +665,14 @@ fn activity_sql(dialect: Dialect, include_query_text: bool) -> &'static str {
              WHERE r.session_id <> @@SPID \
              ORDER BY r.start_time"
         }
+        Dialect::MySql => {
+            "SELECT id, user, host, db, command, time, state, left(info, 300) AS query_text \
+             FROM information_schema.processlist \
+             WHERE id <> CONNECTION_ID() \
+             ORDER BY time DESC \
+             LIMIT 50"
+        }
+        Dialect::Sqlite => "SELECT 'SQLite has no server activity view' AS note LIMIT 1",
     }
 }
 
