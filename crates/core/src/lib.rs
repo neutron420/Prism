@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod ai;
+pub mod conn_uri;
 pub mod diagram;
 pub mod document;
 pub mod error;
@@ -40,6 +41,7 @@ pub use ai::{
     AiConfig, AiProviderKind, DEFAULT_MAX_ROWS_TO_MODEL, LogAnalysisRequest, LogAnalysisResponse,
     MAX_ROWS_TO_MODEL_CAP, SqlAssistMode, SqlAssistRequest, SqlAssistResponse,
 };
+pub use conn_uri::{ParsedConnectionUri, UriParseError, parse_connection_uri};
 pub use diagram::{
     DiagramColumn, DiagramRelation, DiagramSchema, DiagramScope, DiagramTable, MAX_DIAGRAM_TABLES,
     TableId,

@@ -21,7 +21,8 @@ use gpui_kit::*;
 use prism_core::mongo_uri;
 use prism_core::{
     AuthKind, AuthMethod, ConnectionColor, ConnectionProfile, Environment, OverlaySecretStore,
-    ProfileField, ProviderRegistry, SecretKey, SecretStore, ServiceKind, TlsMode,
+    ParsedConnectionUri, ProfileField, ProviderRegistry, SecretKey, SecretStore, ServiceKind,
+    TlsMode, parse_connection_uri,
 };
 use uuid::Uuid;
 
@@ -322,6 +323,68 @@ impl ConnectionFormData {
         }
     }
 
+    /// Applies a parsed connection URI to this draft form.
+    ///
+    /// Preserves a user-typed connection name when non-empty, updates port/database/auth/TLS
+    /// fields to match the URI, enforces production read-only safety when suggested, and never
+    /// stores the raw URI string.
+    pub fn apply_parsed_uri(&mut self, parsed: &ParsedConnectionUri) {
+        self.set_kind(parsed.kind);
+        if self.name.trim().is_empty() {
+            self.name = parsed.suggested_name.clone();
+        }
+        self.host = if parsed.kind == ServiceKind::Sqlite {
+            parsed
+                .local_file_path
+                .clone()
+                .unwrap_or_else(|| parsed.host.clone())
+        } else {
+            parsed.host.clone()
+        };
+        self.port = parsed.port.map(|port| port.to_string()).unwrap_or_default();
+        self.database = match parsed.kind {
+            ServiceKind::Postgres
+            | ServiceKind::Mssql
+            | ServiceKind::MySql
+            | ServiceKind::MongoDb => parsed.database.clone().unwrap_or_default(),
+            _ => String::new(),
+        };
+        self.auth_source = if parsed.kind == ServiceKind::MongoDb {
+            parsed.auth_source.clone().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        self.tls = parsed.tls_mode;
+
+        if parsed.kind == ServiceKind::Sqlite {
+            self.auth_kind = AuthKind::LocalFile;
+            self.username.clear();
+            self.secret.clear();
+            self.ssh_enabled = false;
+        } else if parsed.windows_auth
+            && parsed
+                .kind
+                .supported_auth()
+                .contains(&AuthKind::WindowsAuth)
+        {
+            self.auth_kind = AuthKind::WindowsAuth;
+            self.username.clear();
+            self.secret.clear();
+        } else {
+            self.auth_kind = AuthKind::Credentials;
+            self.username = parsed.username.clone().unwrap_or_default();
+            self.secret = parsed.password.clone().unwrap_or_default();
+        }
+
+        if let Some(environment) = parsed.suggested_environment {
+            self.set_environment(environment);
+        }
+        if parsed.read_only_hint && self.environment != Environment::Prod {
+            self.set_read_only(true);
+        }
+        self.write_confirmation = false;
+    }
+
     /// Switches the environment and applies the production read-only safety rule.
     pub fn set_environment(&mut self, environment: Environment) {
         if self.environment == environment {
@@ -606,6 +669,7 @@ enum TestState {
 }
 
 struct ConnectionInputs {
+    uri_input: Entity<InputState>,
     name: Entity<InputState>,
     host: Entity<InputState>,
     port: Entity<InputState>,
@@ -640,6 +704,13 @@ impl ConnectionInputs {
         };
 
         Self {
+            uri_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(
+                        "postgresql://, mysql://, mssql://, redis://, mongodb+srv://, sqlite://…",
+                    )
+                    .masked(true)
+            }),
             name: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("Connection name")
@@ -736,6 +807,8 @@ pub struct ConnectionDialogView {
     /// Pending debounce and off-thread context lookup; dropping it cancels the previous request.
     suggestions_task: Option<Task<()>>,
     errors: Vec<FieldError>,
+    uri_error: Option<String>,
+    uri_notices: Vec<String>,
     save_error: Option<String>,
     saving: bool,
     test_state: TestState,
@@ -775,6 +848,8 @@ impl ConnectionDialogView {
             suggestions_gen: 0,
             suggestions_task: None,
             errors: Vec::new(),
+            uri_error: None,
+            uri_notices: Vec::new(),
             save_error: None,
             saving: false,
             test_state: TestState::Idle,
@@ -822,8 +897,78 @@ impl ConnectionDialogView {
                 }
             },
         ));
+        this._subscriptions.push(cx.subscribe_in(
+            &this.inputs.uri_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.apply_pasted_uri(window, cx),
+                InputEvent::Change
+                    if !this.inputs.uri_input.read(cx).value().is_empty()
+                        && this.uri_error.take().is_some() =>
+                {
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
         this.refresh_kube_contexts(cx);
         this
+    }
+
+    /// Parses the pasted connection URI, fills the form fields, and clears the raw URI input
+    /// immediately so pasted credentials never remain in the URI box.
+    fn apply_pasted_uri(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.inputs.uri_input.read(cx).value().to_string();
+        let parsed = match parse_connection_uri(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.uri_error = Some(err.to_string());
+                self.uri_notices.clear();
+                cx.notify();
+                return;
+            }
+        };
+
+        self.sync_form(cx);
+        self.form.apply_parsed_uri(&parsed);
+        self.uri_error = None;
+        self.uri_notices = parsed.notices;
+        self.errors.clear();
+        self.test_state = TestState::Idle;
+
+        let name = self.form.name.clone();
+        let host = self.form.host.clone();
+        let port = self.form.port.clone();
+        let database = self.form.database.clone();
+        let auth_source = self.form.auth_source.clone();
+        let username = self.form.username.clone();
+        let secret = self.form.secret.clone();
+
+        self.inputs
+            .name
+            .update(cx, |input, cx| input.set_value(name, window, cx));
+        self.inputs
+            .host
+            .update(cx, |input, cx| input.set_value(host, window, cx));
+        self.inputs
+            .port
+            .update(cx, |input, cx| input.set_value(port, window, cx));
+        self.inputs
+            .database
+            .update(cx, |input, cx| input.set_value(database, window, cx));
+        self.inputs
+            .auth_source
+            .update(cx, |input, cx| input.set_value(auth_source, window, cx));
+        self.inputs
+            .username
+            .update(cx, |input, cx| input.set_value(username, window, cx));
+        self.inputs
+            .secret
+            .update(cx, |input, cx| input.set_value(secret, window, cx));
+        self.inputs
+            .uri_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
     }
 
     /// Moves pasted MongoDB URI credentials out of the host input into the username/password
@@ -1880,6 +2025,63 @@ impl Render for ConnectionDialogView {
             section_card("SSH TUNNEL", ssh_children, cx)
         });
 
+        let uri_card = (!is_edit).then(|| {
+            let mut children = vec![
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.inputs.uri_input).w_full().mask_toggle()),
+                    )
+                    .child(
+                        Button::new("connection-uri-fill")
+                            .small()
+                            .label("Fill")
+                            .tooltip("Parse URI into the form fields and clear the URI input")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.apply_pasted_uri(window, cx);
+                            })),
+                    )
+                    .into_any_element(),
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        "Supports postgres, mysql/mariadb, mssql, redis/rediss, mongodb, and \
+                         sqlite URIs. The URI is cleared after filling and never saved.",
+                    )
+                    .into_any_element(),
+            ];
+            if let Some(error) = &self.uri_error {
+                children.push(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(error.clone())
+                        .into_any_element(),
+                );
+            }
+            for notice in &self.uri_notices {
+                children.push(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(notice.clone())
+                        .into_any_element(),
+                );
+            }
+            section_card("PASTE CONNECTION URI", children, cx)
+        });
+
         v_flex()
             .id("connection-dialog")
             .debug_selector(|| "connection-dialog".to_string())
@@ -1902,6 +2104,7 @@ impl Render for ConnectionDialogView {
                         .child(error),
                 )
             })
+            .when_some(uri_card, |this, card| this.child(card))
             .child(general_card)
             .child(server_card)
             .when_some(ssh_card, |this, card| this.child(card))
@@ -1967,11 +2170,6 @@ fn open_connection_dialog_inner(
     cx: &mut App,
 ) {
     let is_edit = profile.is_some();
-    let kind = profile
-        .as_ref()
-        .map(|profile| profile.kind)
-        .or(initial_kind)
-        .unwrap_or(ServiceKind::Postgres);
     let view = cx.new(|cx| ConnectionDialogView::new(profile, initial_kind, profiles, window, cx));
     let dialog_view = view.clone();
 
@@ -1979,9 +2177,10 @@ fn open_connection_dialog_inner(
         window.open_dialog(cx, move |dialog, _window, cx| {
             let save_view = dialog_view.clone();
             let test_view = dialog_view.clone();
-            let (saving, supports_test, kind_label, test_state) = {
+            let (current_kind, saving, supports_test, kind_label, test_state) = {
                 let state = save_view.read(cx);
                 (
+                    state.form.kind,
                     state.saving,
                     state.providers.supports(state.form.kind),
                     state.form.kind.label(),
@@ -2053,7 +2252,7 @@ fn open_connection_dialog_inner(
                 .child(right);
 
             dialog
-                .title(dialog_heading(kind, is_edit, cx))
+                .title(dialog_heading(current_kind, is_edit, cx))
                 .w(px(580.))
                 .child(dialog_view.clone())
                 .footer(
@@ -2547,5 +2746,118 @@ mod tests {
                 error.message
             );
         }
+    }
+
+    #[test]
+    fn apply_parsed_uri_populates_postgres_and_enforces_prod_read_only() {
+        let parsed = prism_core::parse_connection_uri(
+            "postgresql://admin:s3cr3t%23pw@db.prod.example.com:6432/orders?sslmode=verify-full",
+        )
+        .unwrap();
+        let mut form = ConnectionFormData::new();
+        form.apply_parsed_uri(&parsed);
+
+        assert_eq!(form.kind, ServiceKind::Postgres);
+        assert_eq!(form.name, "orders");
+        assert_eq!(form.host, "db.prod.example.com");
+        assert_eq!(form.port, "6432");
+        assert_eq!(form.database, "orders");
+        assert_eq!(form.username, "admin");
+        assert_eq!(form.secret, "s3cr3t#pw");
+        assert_eq!(form.tls, TlsMode::VerifyFull);
+        assert_eq!(form.environment, Environment::Prod);
+        assert!(form.read_only);
+
+        let (profile, secret) = form.to_profile().expect("valid prod read-only profile");
+        assert_eq!(profile.environment, Environment::Prod);
+        assert!(profile.read_only);
+        assert_eq!(profile.tls, TlsMode::VerifyFull);
+        assert_eq!(secret.as_deref(), Some("s3cr3t#pw"));
+    }
+
+    #[test]
+    fn apply_parsed_uri_preserves_custom_name_and_maps_sqlite_redis_mssql_mongo() {
+        let mut form = ConnectionFormData::new();
+        form.name = "My Cache".to_string();
+        form.secret = "stale-secret".to_string();
+        form.database = "stale-db".to_string();
+
+        let redis =
+            prism_core::parse_connection_uri("rediss://:acl-tok@cache.internal:6380/2").unwrap();
+        form.apply_parsed_uri(&redis);
+        assert_eq!(form.name, "My Cache");
+        assert_eq!(form.kind, ServiceKind::Redis);
+        assert_eq!(form.host, "cache.internal");
+        assert_eq!(form.port, "6380");
+        assert_eq!(form.database, "");
+        assert_eq!(form.username, "");
+        assert_eq!(form.secret, "acl-tok");
+        assert_eq!(form.tls, TlsMode::VerifyFull);
+        assert!(form.to_profile().is_ok());
+
+        let sqlite = prism_core::parse_connection_uri("sqlite:///C:/data/app.db?mode=ro").unwrap();
+        form.ssh_enabled = true;
+        form.apply_parsed_uri(&sqlite);
+        assert_eq!(form.kind, ServiceKind::Sqlite);
+        assert_eq!(form.auth_kind, AuthKind::LocalFile);
+        assert_eq!(form.host, r"C:\data\app.db");
+        assert_eq!(form.port, "");
+        assert_eq!(form.username, "");
+        assert_eq!(form.secret, "");
+        assert!(form.read_only);
+        assert!(!form.ssh_enabled);
+        let (sqlite_profile, sqlite_secret) = form.to_profile().expect("valid sqlite profile");
+        assert_eq!(sqlite_secret, None);
+        assert!(matches!(
+            sqlite_profile.auth,
+            AuthMethod::LocalFile { ref path } if path == r"C:\data\app.db"
+        ));
+
+        let mut win_form = ConnectionFormData::new();
+        win_form.secret = "old-pw".to_string();
+        let mssql = prism_core::parse_connection_uri(
+            "mssql://sql.staging.internal/erp?integratedSecurity=true&encrypt=true",
+        )
+        .unwrap();
+        win_form.apply_parsed_uri(&mssql);
+        assert_eq!(win_form.kind, ServiceKind::Mssql);
+        assert_eq!(win_form.auth_kind, AuthKind::WindowsAuth);
+        assert_eq!(win_form.environment, Environment::Test);
+        assert_eq!(win_form.secret, "");
+        assert_eq!(win_form.tls, TlsMode::VerifyFull);
+        assert!(win_form.to_profile().is_ok());
+
+        let mut mongo_form = ConnectionFormData::new();
+        let mongo = prism_core::parse_connection_uri(
+            "mongodb+srv://app:m0ng0pw@cluster0.example.net/shop?authSource=admin",
+        )
+        .unwrap();
+        mongo_form.apply_parsed_uri(&mongo);
+        assert_eq!(mongo_form.kind, ServiceKind::MongoDb);
+        assert!(!mongo_form.host.contains("m0ng0pw"));
+        assert_eq!(mongo_form.port, "");
+        assert_eq!(mongo_form.database, "shop");
+        assert_eq!(mongo_form.auth_source, "admin");
+        assert_eq!(mongo_form.username, "app");
+        assert_eq!(mongo_form.secret, "m0ng0pw");
+        assert!(mongo_form.to_profile().is_ok());
+    }
+
+    #[test]
+    fn apply_parsed_uri_handles_ipv6_mysql_and_stays_valid() {
+        let parsed = prism_core::parse_connection_uri(
+            "mariadb://u:p@[::1]:3308/analytics?ssl-mode=REQUIRED",
+        )
+        .unwrap();
+        let mut form = ConnectionFormData::new();
+        form.apply_parsed_uri(&parsed);
+        assert_eq!(form.kind, ServiceKind::MySql);
+        assert_eq!(form.host, "[::1]");
+        assert_eq!(form.port, "3308");
+        assert_eq!(form.database, "analytics");
+        assert_eq!(form.tls, TlsMode::Require);
+        let (profile, secret) = form.to_profile().expect("valid ipv6 mysql profile");
+        assert_eq!(profile.host, "[::1]");
+        assert_eq!(secret.as_deref(), Some("p"));
     }
 }
