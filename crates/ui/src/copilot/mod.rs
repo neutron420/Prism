@@ -12,7 +12,7 @@ pub mod scope_bar;
 pub mod sql_card;
 pub mod tool_trace;
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -124,7 +124,7 @@ fn restore_saved_turns(turns: Vec<SavedCopilotTurn>) -> Vec<CopilotTurn> {
                 CopilotTurn::Assistant {
                     status: None,
                     tool_steps,
-                    pending_approvals: VecDeque::new(),
+                    pending_approvals: std::collections::VecDeque::new(),
                     proposals: Vec::new(),
                     text: turn.text,
                     error: None,
@@ -3257,5 +3257,73 @@ mod tests {
             send_bounds.right() <= composer_bounds.right() + tol,
             "send button must stay inside the composer card"
         );
+    }
+
+    #[gpui_kit::test]
+    fn failed_tool_step_starts_collapsed_and_toggles_details(cx: &mut TestAppContext) {
+        let ai: Arc<dyn AiAssistant> = Arc::new(crate::test_support::TestAiAssistant::new());
+        let (panel, vcx) = build_panel_for_ai(cx, ai, Vec::new());
+
+        panel.update(vcx, |panel, cx| {
+            panel.turns.push(CopilotTurn::Assistant {
+                status: None,
+                tool_steps: vec![ToolStepView {
+                    call_id: "call-fail".to_string(),
+                    label: "Describing objects (c1)".to_string(),
+                    state: ToolStepState::Failed("Object not found: public.Activity".to_string()),
+                    expanded: false,
+                }],
+                pending_approvals: std::collections::VecDeque::new(),
+                proposals: Vec::new(),
+                text: String::new(),
+                error: None,
+            });
+            cx.notify();
+        });
+
+        render(vcx);
+        assert!(vcx.debug_bounds("copilot-tool-step-0-0").is_some());
+        assert!(
+            vcx.debug_bounds("copilot-tool-evidence-0-0").is_none(),
+            "failed tool details must start collapsed"
+        );
+
+        vcx.update(|window, cx| {
+            window.click("copilot-tool-step-0-0", cx);
+        });
+        render(vcx);
+        assert!(
+            vcx.debug_bounds("copilot-tool-evidence-0-0").is_some(),
+            "clicking a collapsed failed step reveals details"
+        );
+
+        vcx.update(|window, cx| {
+            window.click("copilot-tool-step-0-0", cx);
+        });
+        render(vcx);
+        assert!(
+            vcx.debug_bounds("copilot-tool-evidence-0-0").is_none(),
+            "clicking again collapses details"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn onboarding_quick_connect_enables_claude_cli_without_secrets(cx: &mut TestAppContext) {
+        let ai = Arc::new(crate::test_support::TestAiAssistant::disabled());
+        let (_panel, vcx) = build_panel_for_ai(cx, ai.clone(), Vec::new());
+
+        render(vcx);
+        assert!(vcx.debug_bounds("copilot-connect-claude-cli").is_some());
+        assert!(vcx.debug_bounds("copilot-connect-codex-cli").is_some());
+        assert!(vcx.debug_bounds("copilot-connect-ollama").is_some());
+
+        vcx.update(|window, cx| {
+            window.click("copilot-connect-claude-cli", cx);
+        });
+        settle(vcx, |_| {
+            ai.config().provider == prism_core::AiProviderKind::ClaudeCli && ai.config().enabled
+        });
+        assert!(ai.config().never_send_row_values);
+        assert!(ai.config().endpoint_url.is_empty());
     }
 }

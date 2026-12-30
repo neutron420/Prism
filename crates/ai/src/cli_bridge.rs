@@ -556,4 +556,113 @@ mod tests {
         assert_eq!(a.len(), 96);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
     }
+
+    fn sample_request(env: prism_core::Environment) -> AgentRequest {
+        let mut profile = prism_core::ConnectionProfile::new(
+            "orders",
+            prism_core::ServiceKind::Postgres,
+            env,
+            "secret-db.internal",
+            prism_core::AuthMethod::Credentials {
+                username: "app".to_string(),
+                secret_key: prism_core::SecretKey::for_profile(Uuid::new_v4()),
+            },
+        );
+        profile.read_only = true;
+        AgentRequest {
+            history: vec![prism_core::ChatTurn {
+                role: prism_core::ChatRole::User,
+                text: "Previous question".to_string(),
+            }],
+            prompt: "List indexes".to_string(),
+            focus: None,
+            scope: prism_core::AgentScope {
+                environment: env,
+                active: Some(profile.id),
+                connections: vec![prism_core::ScopedConnection {
+                    alias: "c1".to_string(),
+                    profile,
+                    database: Some("neondb".to_string()),
+                }],
+            },
+            policy: prism_core::AgentPolicy::default(),
+            limits: prism_core::AgentLimits::default(),
+            providers: std::sync::Arc::new(prism_core::ProviderRegistry::new()),
+            secrets: std::sync::Arc::new(prism_core::InMemorySecretStore::new()),
+        }
+    }
+
+    #[test]
+    fn env_allowlist_excludes_secret_and_database_variables() {
+        for forbidden in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "DATABASE_URL",
+            "PGPASSWORD",
+            "COMSPEC",
+        ] {
+            assert!(
+                !ALLOWED_ENV_VARS.contains(&forbidden),
+                "{forbidden} must not be forwarded to CLI subprocess"
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_includes_scope_without_leaking_host_and_session_dir_cleans_up() {
+        let request = sample_request(prism_core::Environment::Prod);
+        let prompt = build_cli_prompt(&request);
+        assert!(prompt.contains("Prod"));
+        assert!(prompt.contains("metadata-only mode: true"));
+        assert!(prompt.contains("c1"));
+        assert!(prompt.contains("Previous question"));
+        assert!(!prompt.contains("secret-db.internal"));
+
+        let (dir, manifest_path, mcp_config_path) =
+            prepare_session_dir(&request, Path::new("/bin/prism"), "tok-xyz").unwrap();
+        let saved_dir = dir.path().to_path_buf();
+        assert!(manifest_path.is_file());
+        assert!(mcp_config_path.is_file());
+        let mcp_json: Value =
+            serde_json::from_slice(&std::fs::read(&mcp_config_path).unwrap()).unwrap();
+        assert_eq!(
+            mcp_json["mcpServers"]["prism"]["env"][MCP_SESSION_TOKEN_ENV],
+            "tok-xyz"
+        );
+        drop(dir);
+        assert!(
+            !saved_dir.exists(),
+            "temp session dir must be cleaned up on drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_cli_agent_respects_cancel_and_reports_missing_binary() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = run_cli_agent(
+            AiProviderKind::ClaudeCli,
+            None,
+            sample_request(prism_core::Environment::Dev),
+            tx.clone(),
+            cancelled,
+        )
+        .await
+        .expect_err("pre-cancelled run must return Cancelled");
+        assert!(matches!(err, CoreError::Cancelled));
+
+        let err = run_cli_agent(
+            AiProviderKind::ClaudeCli,
+            Some("/nonexistent/prism-missing-cli-binary"),
+            sample_request(prism_core::Environment::Dev),
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("missing binary must return clear provider error");
+        assert!(matches!(err, CoreError::Provider(msg) if msg.contains("was not found")));
+    }
 }

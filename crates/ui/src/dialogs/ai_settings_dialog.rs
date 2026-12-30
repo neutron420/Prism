@@ -964,4 +964,78 @@ mod tests {
             "probe failures render inline next to the badge"
         );
     }
+
+    #[test]
+    fn gemini_preset_uses_current_model_and_cli_form_drops_endpoint_and_key() {
+        let gemini = super::PROVIDER_PRESETS
+            .iter()
+            .find(|preset| preset.id == "preset-gemini")
+            .expect("Gemini preset exists");
+        assert_eq!(gemini.provider, AiProviderKind::Gemini);
+        assert_eq!(
+            gemini.endpoint_url,
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        );
+        assert_eq!(gemini.model, "gemini-3.5-flash-lite");
+
+        let cli_form = AiSettingsForm {
+            provider: AiProviderKind::ClaudeCli,
+            enabled: true,
+            endpoint_url: "https://ignored.example/v1".to_string(),
+            model: "ignored".to_string(),
+            cli_path: "  /usr/local/bin/claude  ".to_string(),
+            api_key: "must-be-ignored".to_string(),
+            never_send_row_values: true,
+            save_history: true,
+        };
+        let (built, key) = cli_form.build().expect("CLI form builds cleanly");
+        assert_eq!(built.provider, AiProviderKind::ClaudeCli);
+        assert!(built.endpoint_url.is_empty());
+        assert_eq!(built.cli_path.as_deref(), Some("/usr/local/bin/claude"));
+        assert_eq!(key, None);
+    }
+
+    #[gpui_kit::test]
+    fn test_tool_calling_blocks_when_form_has_unsaved_changes(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let ai = Arc::new(crate::test_support::TestAiAssistant::new());
+        ai.set_tool_calling_probe(Ok(ToolCallingSupport::Native));
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            cx.set_global(TokioRuntime::new().expect("test I/O runtime"));
+        });
+        let captured: Rc<RefCell<Option<Entity<AiSettingsDialogView>>>> = Rc::default();
+        let capture = captured.clone();
+        let ai_for_view = ai.clone();
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| AiSettingsDialogView::new(ai_for_view.clone(), window, cx));
+            *capture.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = captured.borrow_mut().take().unwrap();
+
+        render(vcx);
+        vcx.update(|window, cx| {
+            window.click("preset-gemini", cx);
+        });
+        render(vcx);
+        vcx.update(|window, cx| {
+            window.click("ai-test-tool-calling", cx);
+        });
+        render(vcx);
+        let error = view
+            .read_with(vcx, |view, _| view.tool_calling_error.clone())
+            .expect("dirty guard must report unsaved changes");
+        assert!(error.contains("Unsaved changes"), "{error}");
+        assert!(
+            vcx.debug_bounds("ai-tool-calling-error").is_some(),
+            "unsaved-changes guard renders inline"
+        );
+        assert_eq!(
+            ai.config().provider,
+            AiProviderKind::OpenAiCompatible,
+            "dirty probe must not mutate saved config"
+        );
+    }
 }

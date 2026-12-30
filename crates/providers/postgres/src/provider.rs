@@ -2977,4 +2977,26 @@ mod tests {
         let other = CoreError::Query("database \"foo\" does not exist (SQLSTATE 3D000)".into());
         assert!(!is_default_db_permission_error(&other));
     }
+
+    #[test]
+    fn exact_case_quoted_name_preserves_pascal_case_and_rejects_unsafe_inputs() {
+        assert_eq!(
+            exact_case_quoted_name("public.Activity").as_deref(),
+            Some("\"public\".\"Activity\"")
+        );
+        assert_eq!(
+            exact_case_quoted_name("WorkspaceMember").as_deref(),
+            Some("\"WorkspaceMember\"")
+        );
+        assert_eq!(
+            exact_case_quoted_name(" mySchema . MyTable ").as_deref(),
+            Some("\"mySchema\".\"MyTable\"")
+        );
+        assert_eq!(exact_case_quoted_name("public.users"), None);
+        assert_eq!(exact_case_quoted_name("\"public\".\"Activity\""), None);
+        assert_eq!(exact_case_quoted_name(""), None);
+        assert_eq!(exact_case_quoted_name("a.B.c"), None);
+        assert_eq!(exact_case_quoted_name("public."), None);
+        assert_eq!(exact_case_quoted_name(".Activity"), None);
+    }
 }

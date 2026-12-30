@@ -818,4 +818,112 @@ mod tests {
         assert_eq!(response.tool_calls.len(), 1);
         assert_eq!(response.tool_calls[0].arguments, "{\"env\":\"dev\"}");
     }
+
+    fn spawn_mock_http(
+        content_type: &'static str,
+        status: &'static str,
+        body: &'static str,
+    ) -> (
+        String,
+        std::sync::mpsc::Receiver<String>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        (format!("http://{addr}/v1"), rx, handle)
+    }
+
+    #[tokio::test]
+    async fn anthropic_client_sends_headers_and_parses_text_and_sse() {
+        let secrets = Arc::new(prism_core::InMemorySecretStore::new());
+        secrets
+            .set(
+                &SecretKey::for_ai_provider(AiProviderKind::Anthropic).unwrap(),
+                "sk-ant-mock-123",
+            )
+            .unwrap();
+        let client = reqwest::Client::new();
+
+        // Non-streaming text completion
+        let (url, rx, server) = spawn_mock_http(
+            "application/json",
+            "200 OK",
+            r#"{"content":[{"type":"text","text":"All indexes look healthy."}]}"#,
+        );
+        let transport =
+            AnthropicChatClient::new(client.clone(), url, "claude-sonnet-4-5", secrets.clone());
+        let text = transport
+            .complete_text(
+                vec![json!({ "role": "user", "content": "Check indexes" })],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("complete_text succeeds");
+        assert_eq!(text, "All indexes look healthy.");
+        let raw_req = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(raw_req.contains("post /v1/messages "), "{raw_req}");
+        assert!(raw_req.contains("x-api-key: sk-ant-mock-123"), "{raw_req}");
+        assert!(
+            raw_req.contains("anthropic-version: 2023-06-01"),
+            "{raw_req}"
+        );
+        server.join().unwrap();
+
+        // Streaming SSE response
+        let sse_body = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Indexed \"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let (url, _rx, server) = spawn_mock_http("text/event-stream", "200 OK", sse_body);
+        let transport =
+            AnthropicChatClient::new(client.clone(), url, "claude-sonnet-4-5", secrets.clone());
+        let streamed = Arc::new(Mutex::new(String::new()));
+        let sink = streamed.clone();
+        let on_delta: DeltaCallback = Arc::new(move |chunk| sink.lock().unwrap().push_str(chunk));
+        let response = transport
+            .complete_chat(
+                vec![json!({ "role": "user", "content": "hi" })],
+                Vec::new(),
+                None,
+                Some(on_delta),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("streaming chat succeeds");
+        assert_eq!(response.content, "Indexed OK");
+        assert_eq!(*streamed.lock().unwrap(), "Indexed OK");
+        server.join().unwrap();
+
+        // Missing API key returns Auth error before hitting network
+        let empty_transport = AnthropicChatClient::new(
+            client,
+            "http://127.0.0.1:9/v1",
+            "claude-sonnet-4-5",
+            Arc::new(prism_core::InMemorySecretStore::new()),
+        );
+        let err = empty_transport
+            .complete_text(
+                vec![json!({ "role": "user", "content": "hi" })],
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("missing key must fail");
+        assert!(matches!(err, CoreError::Auth(_)), "{err:?}");
+    }
 }

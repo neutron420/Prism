@@ -899,4 +899,196 @@ mod tests {
         assert!(tsql.contains("N'%"), "{tsql}");
         assert!(tsql.contains("a![b]"), "{tsql}");
     }
+
+    struct StubDescribeProvider {
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl prism_core::ConnectionProvider for StubDescribeProvider {
+        fn id(&self) -> uuid::Uuid {
+            uuid::Uuid::nil()
+        }
+
+        fn kind(&self) -> prism_core::ServiceKind {
+            prism_core::ServiceKind::Postgres
+        }
+
+        fn read_only(&self) -> bool {
+            true
+        }
+
+        async fn test_connection(&self) -> prism_core::CoreResult<()> {
+            Ok(())
+        }
+
+        async fn disconnect(&self) -> prism_core::CoreResult<()> {
+            Ok(())
+        }
+
+        fn as_sql(self: Arc<Self>) -> Option<Arc<dyn prism_core::SqlProvider>> {
+            Some(self)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl prism_core::SqlProvider for StubDescribeProvider {
+        async fn list_databases(&self) -> prism_core::CoreResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+
+        async fn list_tables(&self, _: Option<&str>) -> prism_core::CoreResult<Vec<TableRef>> {
+            Ok(Vec::new())
+        }
+
+        async fn list_routines(
+            &self,
+            _: Option<&str>,
+        ) -> prism_core::CoreResult<Vec<prism_core::RoutineRef>> {
+            Ok(Vec::new())
+        }
+
+        async fn list_sequences(
+            &self,
+            _: Option<&str>,
+        ) -> prism_core::CoreResult<Vec<prism_core::SequenceRef>> {
+            Ok(Vec::new())
+        }
+
+        async fn describe_table(
+            &self,
+            _: &TableRef,
+        ) -> prism_core::CoreResult<Vec<prism_core::ColumnMeta>> {
+            Ok(Vec::new())
+        }
+
+        async fn execute(&self, _: QueryRequest) -> prism_core::CoreResult<TabularResult> {
+            Ok(TabularResult::new(Vec::new(), Vec::new()))
+        }
+
+        async fn explain(
+            &self,
+            _: ExplainRequest,
+        ) -> prism_core::CoreResult<prism_core::ExecutionPlan> {
+            Err(CoreError::Unsupported("stub"))
+        }
+
+        async fn describe_object(
+            &self,
+            name: &str,
+        ) -> prism_core::CoreResult<prism_core::ObjectDetails> {
+            self.seen.lock().unwrap().push(name.to_string());
+            let (schema, table) = name.split_once('.').unwrap_or(("public", name));
+            Ok(prism_core::ObjectDetails {
+                schema: schema.to_string(),
+                name: table.to_string(),
+                kind: "table".to_string(),
+                row_estimate: Some(1),
+                columns: Vec::new(),
+                indexes: Vec::new(),
+                foreign_keys: Vec::new(),
+                referenced_by: Vec::new(),
+                triggers: Vec::new(),
+            })
+        }
+    }
+
+    struct StubDescribeFactory {
+        provider: Arc<StubDescribeProvider>,
+    }
+
+    #[async_trait::async_trait]
+    impl prism_core::ProviderFactory for StubDescribeFactory {
+        fn kind(&self) -> prism_core::ServiceKind {
+            prism_core::ServiceKind::Postgres
+        }
+
+        async fn connect(
+            &self,
+            _: &prism_core::ConnectionProfile,
+            _: Arc<dyn prism_core::SecretStore>,
+        ) -> prism_core::CoreResult<Arc<dyn prism_core::ConnectionProvider>> {
+            Ok(self.provider.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn sql_describe_allows_up_to_twenty_objects_and_rejects_twenty_one() {
+        let provider = Arc::new(StubDescribeProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = prism_core::ProviderRegistry::new();
+        registry.register(Arc::new(StubDescribeFactory {
+            provider: provider.clone(),
+        }));
+        let mut profile = prism_core::ConnectionProfile::new(
+            "pg",
+            prism_core::ServiceKind::Postgres,
+            prism_core::Environment::Dev,
+            "127.0.0.1",
+            prism_core::AuthMethod::Credentials {
+                username: "reader".to_string(),
+                secret_key: prism_core::SecretKey::for_profile(uuid::Uuid::new_v4()),
+            },
+        );
+        profile.read_only = true;
+        let scope = prism_core::AgentScope {
+            environment: prism_core::Environment::Dev,
+            active: Some(profile.id),
+            connections: vec![ScopedConnection {
+                alias: "c1".to_string(),
+                profile,
+                database: Some("neondb".to_string()),
+            }],
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = Arc::new(ToolRunState {
+            scope,
+            policy: prism_core::AgentPolicy::default(),
+            limits: prism_core::AgentLimits::default(),
+            sessions: Arc::new(crate::session::SessionCache::new(
+                Arc::new(registry),
+                Arc::new(prism_core::InMemorySecretStore::new()),
+            )),
+            events: tx,
+            conversation_approvals: std::sync::Mutex::new(std::collections::HashSet::new()),
+            conversation_prod_logs: std::sync::atomic::AtomicBool::new(false),
+            conversation_prod_data: std::sync::atomic::AtomicBool::new(false),
+            approval_serial: tokio::sync::Mutex::new(()),
+            approval_wait: crate::tools::ApprovalWaitTracker::new(),
+        });
+        let cancel = CancellationToken::new();
+
+        let eleven: Vec<String> = (1..=11).map(|i| format!("public.Table{i}")).collect();
+        let ok = describe(
+            &serde_json::json!({ "connection": "c1", "objects": eleven }),
+            &state,
+            &cancel,
+        )
+        .await
+        .expect("11 objects must succeed in one call");
+        assert!(ok.body.contains("Table11"), "{}", ok.body);
+        assert_eq!(provider.seen.lock().unwrap().len(), 11);
+
+        let twenty: Vec<String> = (1..=20).map(|i| format!("public.T{i}")).collect();
+        assert!(
+            describe(
+                &serde_json::json!({ "connection": "c1", "objects": twenty }),
+                &state,
+                &cancel
+            )
+            .await
+            .is_ok()
+        );
+
+        let twenty_one: Vec<String> = (1..=21).map(|i| format!("public.T{i}")).collect();
+        let err = describe(
+            &serde_json::json!({ "connection": "c1", "objects": twenty_one }),
+            &state,
+            &cancel,
+        )
+        .await
+        .expect_err("21 objects must be rejected");
+        assert!(matches!(err, ToolError::Failed(msg) if msg.contains("at most 20")));
+    }
 }
