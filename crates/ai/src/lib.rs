@@ -29,10 +29,13 @@ use crate::client::{
 
 mod agent;
 mod anthropic;
+mod cli_bridge;
+pub mod cli_detect;
 mod client;
 mod history;
 mod investigate;
 pub mod local_detect;
+pub mod mcp;
 mod policy;
 mod redact;
 mod render;
@@ -226,7 +229,8 @@ impl OpenAiAssistant {
             }
             AiProviderKind::ClaudeCli | AiProviderKind::CodexCli => {
                 Err(CoreError::Provider(format!(
-                    "{} bridge is not active on this branch yet; complete Phase C to enable it.",
+                    "{} runs through Copilot's read-only MCP bridge. Use Prism Copilot chat \
+                     instead of single-shot HTTP completions.",
                     config.provider.label()
                 )))
             }
@@ -358,6 +362,27 @@ impl AiAssistant for OpenAiAssistant {
     }
 
     async fn test_tool_calling(&self, cancel: CancellationToken) -> CoreResult<ToolCallingSupport> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let config = self.config();
+        if !config.enabled {
+            return Err(CoreError::Provider(
+                "AI assistant is disabled. Enable it in AI settings.".to_string(),
+            ));
+        }
+        if config.provider.is_cli() {
+            cli_detect::probe_cli(config.provider, config.cli_path.as_deref())
+                .await
+                .ok_or_else(|| {
+                    let binary = cli_detect::binary_stem(config.provider).unwrap_or("cli");
+                    CoreError::Provider(format!(
+                        "{} (`{binary}`) was not found on PATH or standard install locations.",
+                        config.provider.label()
+                    ))
+                })?;
+            return Ok(ToolCallingSupport::Native);
+        }
         let transport = self.configured_transport(&cancel)?;
         let support = transport.probe_tool_calling(cancel).await?;
         let mut config = self.lock_config();
@@ -379,7 +404,25 @@ impl AiAssistant for OpenAiAssistant {
         events: mpsc::UnboundedSender<AgentEvent>,
         cancel: CancellationToken,
     ) -> CoreResult<AgentOutcome> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         let config = self.config();
+        if !config.enabled {
+            return Err(CoreError::Provider(
+                "AI assistant is disabled. Enable it in AI settings.".to_string(),
+            ));
+        }
+        if config.provider.is_cli() {
+            return cli_bridge::run_cli_agent(
+                config.provider,
+                config.cli_path.as_deref(),
+                request,
+                events,
+                cancel,
+            )
+            .await;
+        }
         let transport = self.configured_transport(&cancel)?;
         let transport: Arc<dyn ChatTransport> = Arc::new(transport);
         agent::run_agent(transport, request, config.tool_calling, events, cancel).await
