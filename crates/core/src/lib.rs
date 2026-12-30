@@ -13,6 +13,7 @@ pub mod error;
 pub mod export;
 pub mod import;
 pub mod log_level;
+pub mod mcp_config;
 pub mod mongo_uri;
 pub mod object_info;
 pub mod plan;
@@ -54,6 +55,10 @@ pub use error::{CoreError, CoreResult};
 pub use export::{CsvOptions, cell_to_json, csv_field, hex_bytes, write_csv, write_json};
 pub use import::{ImportReport, ImportedConnection, SkippedConnection};
 pub use log_level::LogLevel;
+pub use mcp_config::{
+    MCP_SESSION_TOKEN_ENV, McpClientTarget, McpConfigError, McpConfigFormat, McpSnippet,
+    render_mcp_config, render_mcp_config_with_env_refs, validate_env_var_name, validate_exe_path,
+};
 pub use mongo_uri::{
     append_query_param, database, has_userinfo, hosts, inject_userinfo, is_mongo_uri, is_srv_uri,
     query_param, split_userinfo,

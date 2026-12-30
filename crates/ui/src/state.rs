@@ -1,14 +1,73 @@
 //! Global application services and the profile list model shared by the UI views.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use gpui_kit::{App, Context, EventEmitter, Global, Task};
 use prism_core::{
-    AiAssistant, ConnectionProfile, CoreResult, ProfileService, ProviderRegistry, SecretStore,
+    AiAssistant, AiProviderKind, CancellationToken, ConnectionProfile, CoreResult, ProfileService,
+    ProviderRegistry, SecretStore,
 };
 use uuid::Uuid;
 
 use crate::runtime;
+
+/// One selectable model returned by live AI model discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiModelOption {
+    /// Model identifier sent to the provider endpoint.
+    pub id: String,
+    /// Optional human-readable label (for example Anthropic's `display_name`).
+    pub display_name: Option<String>,
+}
+
+/// Outcome of a live AI model discovery request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiModelListOutcome {
+    /// Live models filtered for chat and sorted with recommended models first.
+    Models(Vec<AiModelOption>),
+    /// Endpoint returned `404` because it does not expose `/models`.
+    UnsupportedEndpoint,
+    /// Local CLI provider manages its own active model.
+    CliManaged,
+}
+
+/// Boxed future returned by [`AiModelDiscovery`].
+pub type AiModelListFuture =
+    Pin<Box<dyn Future<Output = CoreResult<AiModelListOutcome>> + Send + 'static>>;
+
+/// Callback function wired by `crates/app` to query live provider model lists.
+pub type AiModelListFn = dyn Fn(AiProviderKind, String, Option<String>, CancellationToken) -> AiModelListFuture
+    + Send
+    + Sync;
+
+/// Optional global service for live AI model discovery.
+///
+/// Kept separate from [`AppServices`] and [`AiAssistant`] so existing traits and test fixtures
+/// stay untouched and `prism-ui` remains independent of `prism-ai`.
+#[derive(Clone)]
+pub struct AiModelDiscovery(pub Arc<AiModelListFn>);
+
+impl Global for AiModelDiscovery {}
+
+impl AiModelDiscovery {
+    /// Wraps a discovery callback into the GPUI global handle.
+    pub fn new(callback: Arc<AiModelListFn>) -> Self {
+        Self(callback)
+    }
+
+    /// Invokes the discovery callback for `provider` and `endpoint_url`.
+    pub fn fetch(
+        &self,
+        provider: AiProviderKind,
+        endpoint_url: String,
+        inline_api_key: Option<String>,
+        cancel: CancellationToken,
+    ) -> AiModelListFuture {
+        (self.0)(provider, endpoint_url, inline_api_key, cancel)
+    }
+}
 
 /// Long-lived services created once at startup and shared by every view.
 pub struct AppServices {
