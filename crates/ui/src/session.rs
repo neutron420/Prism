@@ -6,8 +6,8 @@
 //! profile list and registered providers without touching any live session.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::OpenOptions;
-use std::io::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -15,12 +15,40 @@ use gpui_kit::{Bounds, Pixels, Size, WindowBounds, point, px, size};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use prism_core::{ConnectionProfile, CoreResult, ProviderRegistry};
+use prism_core::{ConnectionProfile, CoreError, CoreResult, ProviderRegistry};
 
 use crate::workspace_view::{PanelFlavor, panel_flavor_for};
 
 /// Schema version of the persisted workspace document.
 pub const SESSION_VERSION: u32 = 1;
+
+/// Maximum UTF-8 byte length persisted for a single unsaved SQL editor tab (`128 KiB`).
+pub const MAX_SAVED_SQL_BYTES: usize = 128 * 1024;
+
+/// Maximum serialized byte size allowed for `workspace_state.json` (`4 MiB`).
+pub const MAX_SESSION_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Marker appended when an oversized SQL draft is truncated for session persistence.
+pub const SQL_TRUNCATION_MARKER: &str =
+    "\n-- [truncated: SQL draft exceeded 128 KiB session limit]";
+
+/// Truncates `text` to at most [`MAX_SAVED_SQL_BYTES`] bytes on a valid UTF-8 boundary.
+///
+/// Drafts within the cap are returned verbatim (unsaved SQL literals are never redacted).
+pub fn cap_sql_draft(text: &str) -> String {
+    if text.len() <= MAX_SAVED_SQL_BYTES {
+        return text.to_string();
+    }
+    let budget = MAX_SAVED_SQL_BYTES.saturating_sub(SQL_TRUNCATION_MARKER.len());
+    let mut end = budget.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + SQL_TRUNCATION_MARKER.len());
+    out.push_str(&text[..end]);
+    out.push_str(SQL_TRUNCATION_MARKER);
+    out
+}
 
 /// Where the SQL console result pane is docked relative to the editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -188,6 +216,9 @@ pub struct WorkspaceSession {
     /// Last window mode, position and size, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<SavedWindow>,
+    /// Whether the one-time notice about locally stored SQL drafts has been shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sql_draft_notice_shown: bool,
 }
 
 impl Default for WorkspaceSession {
@@ -200,6 +231,7 @@ impl Default for WorkspaceSession {
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::default(),
             window: None,
+            sql_draft_notice_shown: false,
         }
     }
 }
@@ -269,6 +301,9 @@ pub enum MongoTabMode {
 pub enum SavedTab {
     /// One SQL console of a connection.
     Sql {
+        /// Stable identifier assigned to this console tab across restarts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<Uuid>,
         /// Connection profile the console belongs to.
         connection_id: Uuid,
         /// Console ordinal shown in the tab title.
@@ -276,7 +311,7 @@ pub enum SavedTab {
         /// Active database of the console, or `None` for the profile default.
         #[serde(default)]
         database: Option<String>,
-        /// Editor text.
+        /// Editor text (verbatim, capped at [`MAX_SAVED_SQL_BYTES`]).
         #[serde(default)]
         text: String,
         /// Table this console was opened from, when it is a table preview tab.
@@ -389,6 +424,8 @@ pub enum LoadOutcome {
     Corrupt,
     /// The file was written by a newer Prism version.
     Unsupported,
+    /// The file exceeded [`MAX_SESSION_FILE_BYTES`] and was not read into memory.
+    Oversized,
     /// The file could not be read, or an invalid file could not be moved aside safely.
     Unreadable,
 }
@@ -436,9 +473,38 @@ impl SessionStore {
         PathBuf::from(name)
     }
 
-    /// Loads the persisted session, quarantining an invalid document.
+    /// Loads the persisted session, rejecting oversized files and quarantining corrupt JSON.
     pub fn load(&self) -> LoadOutcome {
-        let raw = match std::fs::read(&self.path) {
+        let metadata = match std::fs::metadata(&self.path) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return LoadOutcome::Missing;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %err,
+                    "could not inspect the workspace session file"
+                );
+                return LoadOutcome::Unreadable;
+            }
+        };
+        if metadata.len() > MAX_SESSION_FILE_BYTES {
+            tracing::warn!(
+                path = %self.path.display(),
+                size = metadata.len(),
+                max_bytes = MAX_SESSION_FILE_BYTES,
+                "workspace session file exceeds the size limit; refusing to load"
+            );
+            return LoadOutcome::Oversized;
+        }
+
+        let raw = match File::open(&self.path).and_then(|file| {
+            let mut buf = Vec::new();
+            file.take(MAX_SESSION_FILE_BYTES + 1)
+                .read_to_end(&mut buf)?;
+            Ok(buf)
+        }) {
             Ok(raw) => raw,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return LoadOutcome::Missing;
@@ -452,6 +518,14 @@ impl SessionStore {
                 return LoadOutcome::Unreadable;
             }
         };
+        if raw.len() as u64 > MAX_SESSION_FILE_BYTES {
+            tracing::warn!(
+                path = %self.path.display(),
+                max_bytes = MAX_SESSION_FILE_BYTES,
+                "workspace session file grew past the size limit during read; refusing to load"
+            );
+            return LoadOutcome::Oversized;
+        }
 
         // Check the schema version before decoding the full document so a newer version with
         // unknown tab variants is reported as unsupported instead of being quarantined as corrupt.
@@ -502,7 +576,20 @@ impl SessionStore {
             return Ok(());
         }
 
-        let bytes = serde_json::to_vec_pretty(session)?;
+        let mut bounded = session.clone();
+        for tab in &mut bounded.tabs {
+            if let SavedTab::Sql { text, .. } = tab {
+                *text = cap_sql_draft(text);
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(&bounded)?;
+        if bytes.len() as u64 > MAX_SESSION_FILE_BYTES {
+            return Err(CoreError::InvalidConfig(format!(
+                "workspace session exceeds the {} byte size limit ({} bytes)",
+                MAX_SESSION_FILE_BYTES,
+                bytes.len()
+            )));
+        }
         let tmp_path = self.temp_path(seq);
         let write_result = (|| -> CoreResult<()> {
             if let Some(parent) = self.path.parent()
@@ -551,6 +638,15 @@ pub fn restore_plan(
     profiles: &[ConnectionProfile],
     providers: &ProviderRegistry,
 ) -> (Vec<SavedTab>, Option<usize>) {
+    restore_plan_with_id_gen(session, profiles, providers, Uuid::new_v4)
+}
+
+fn restore_plan_with_id_gen(
+    session: &WorkspaceSession,
+    profiles: &[ConnectionProfile],
+    providers: &ProviderRegistry,
+    mut next_id: impl FnMut() -> Uuid,
+) -> (Vec<SavedTab>, Option<usize>) {
     let profiles: HashMap<Uuid, &ConnectionProfile> = profiles
         .iter()
         .map(|profile| (profile.id, profile))
@@ -559,6 +655,17 @@ pub fn restore_plan(
     let mut remap = vec![None; session.tabs.len()];
     let mut seen_non_sql = HashSet::new();
     let mut seen_documents = HashSet::new();
+    let mut reserved_sql_tab_ids: HashSet<Uuid> = session
+        .tabs
+        .iter()
+        .filter_map(|tab| match tab {
+            SavedTab::Sql {
+                tab_id: Some(id), ..
+            } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let mut seen_sql_tab_ids = HashSet::new();
 
     for (index, tab) in session.tabs.iter().enumerate() {
         let Some(profile) = profiles.get(&tab.connection_id()) else {
@@ -586,8 +693,21 @@ pub fn restore_plan(
                 }
             }
         }
+        let mut restored_tab = tab.clone();
+        if let SavedTab::Sql {
+            tab_id: Some(id), ..
+        } = &mut restored_tab
+            && !seen_sql_tab_ids.insert(*id)
+        {
+            let mut fresh = next_id();
+            while !reserved_sql_tab_ids.insert(fresh) {
+                fresh = next_id();
+            }
+            seen_sql_tab_ids.insert(fresh);
+            *id = fresh;
+        }
         remap[index] = Some(kept.len());
-        kept.push(tab.clone());
+        kept.push(restored_tab);
     }
 
     let active_tab = match session.active_tab {
@@ -619,8 +739,9 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        LoadOutcome, MongoTabMode, ResultSplitOrientation, SESSION_VERSION, SavedCopilot,
-        SavedSidebar, SavedTab, SavedWindow, SavedWindowMode, SessionStore, WorkspaceSession,
+        LoadOutcome, MAX_SAVED_SQL_BYTES, MAX_SESSION_FILE_BYTES, MongoTabMode,
+        ResultSplitOrientation, SESSION_VERSION, SQL_TRUNCATION_MARKER, SavedCopilot, SavedSidebar,
+        SavedTab, SavedWindow, SavedWindowMode, SessionStore, WorkspaceSession, cap_sql_draft,
         resolve_window_bounds, restore_plan,
     };
 
@@ -629,6 +750,7 @@ mod tests {
             version: SESSION_VERSION,
             tabs: vec![
                 SavedTab::Sql {
+                    tab_id: Some(Uuid::new_v4()),
                     connection_id: Uuid::new_v4(),
                     ordinal: 2,
                     database: Some("score_rp".to_string()),
@@ -672,6 +794,7 @@ mod tests {
                 width: 1600.0,
                 height: 1000.0,
             }),
+            sql_draft_notice_shown: false,
         }
     }
 
@@ -984,6 +1107,7 @@ mod tests {
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
             window: None,
+            sql_draft_notice_shown: false,
         };
 
         store.save(2, &newer).expect("newer save");
@@ -1042,6 +1166,7 @@ mod tests {
             version: SESSION_VERSION,
             tabs: vec![
                 SavedTab::Sql {
+                    tab_id: None,
                     connection_id: kept.id,
                     ordinal: 1,
                     database: None,
@@ -1049,6 +1174,7 @@ mod tests {
                     table_source: None,
                 },
                 SavedTab::Sql {
+                    tab_id: None,
                     connection_id: deleted.id,
                     ordinal: 1,
                     database: None,
@@ -1056,6 +1182,7 @@ mod tests {
                     table_source: None,
                 },
                 SavedTab::Sql {
+                    tab_id: None,
                     connection_id: kept.id,
                     ordinal: 2,
                     database: None,
@@ -1068,6 +1195,7 @@ mod tests {
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
             window: None,
+            sql_draft_notice_shown: false,
         };
 
         let (tabs, active) = restore_plan(&session, std::slice::from_ref(&kept), &providers);
@@ -1085,6 +1213,7 @@ mod tests {
             version: SESSION_VERSION,
             tabs: vec![
                 SavedTab::Sql {
+                    tab_id: None,
                     connection_id: deleted.id,
                     ordinal: 1,
                     database: None,
@@ -1092,6 +1221,7 @@ mod tests {
                     table_source: None,
                 },
                 SavedTab::Sql {
+                    tab_id: None,
                     connection_id: kept.id,
                     ordinal: 3,
                     database: None,
@@ -1104,6 +1234,7 @@ mod tests {
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
             window: None,
+            sql_draft_notice_shown: false,
         };
         let (tabs, active) = restore_plan(&first_deleted, std::slice::from_ref(&kept), &providers);
         assert_eq!(tabs.len(), 1);
@@ -1124,6 +1255,7 @@ mod tests {
                 copilot: SavedCopilot::default(),
                 sql_result_orientation: ResultSplitOrientation::Bottom,
                 window: None,
+                sql_draft_notice_shown: false,
             },
             &[kept],
             &providers,
@@ -1141,6 +1273,7 @@ mod tests {
             version: SESSION_VERSION,
             tabs: vec![
                 SavedTab::Sql {
+                    tab_id: None,
                     connection_id: id,
                     ordinal: 1,
                     database: None,
@@ -1157,6 +1290,7 @@ mod tests {
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
             window: None,
+            sql_draft_notice_shown: false,
         };
 
         changed.kind = ServiceKind::Redis;
@@ -1198,6 +1332,7 @@ mod tests {
                     db_index: 1,
                 },
                 SavedTab::Sql {
+                    tab_id: None,
                     connection_id: postgres.id,
                     ordinal: 1,
                     database: None,
@@ -1205,6 +1340,7 @@ mod tests {
                     table_source: None,
                 },
                 SavedTab::Sql {
+                    tab_id: None,
                     connection_id: postgres.id,
                     ordinal: 2,
                     database: Some("analytics".to_string()),
@@ -1227,6 +1363,7 @@ mod tests {
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
             window: None,
+            sql_draft_notice_shown: false,
         };
 
         let (tabs, active) = restore_plan(&session, &[redis.clone(), postgres, minio], &providers);
@@ -1238,6 +1375,7 @@ mod tests {
                     db_index: 0
                 },
                 SavedTab::Sql {
+                    tab_id: None,
                     connection_id: session.tabs[2].connection_id(),
                     ordinal: 1,
                     database: None,
@@ -1245,6 +1383,7 @@ mod tests {
                     table_source: None,
                 },
                 SavedTab::Sql {
+                    tab_id: None,
                     connection_id: session.tabs[2].connection_id(),
                     ordinal: 2,
                     database: Some("analytics".to_string()),
@@ -1312,6 +1451,7 @@ mod tests {
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
             window: None,
+            sql_draft_notice_shown: false,
         };
 
         let (tabs, active) = restore_plan(&session, std::slice::from_ref(&mongo), &providers);
@@ -1340,5 +1480,271 @@ mod tests {
                 pipeline: String::new(),
             }
         );
+    }
+
+    #[test]
+    fn cap_sql_draft_preserves_verbatim_and_truncates_utf8_boundaries() {
+        let literal = "SELECT * FROM tokens WHERE key = 'sk-literal-12345'";
+        assert_eq!(cap_sql_draft(literal), literal);
+
+        let exact = "a".repeat(MAX_SAVED_SQL_BYTES);
+        assert_eq!(cap_sql_draft(&exact), exact);
+
+        // 4-byte emoji straddling the truncation budget must never panic or split UTF-8.
+        let budget = MAX_SAVED_SQL_BYTES - SQL_TRUNCATION_MARKER.len();
+        let mut multibyte = "x".repeat(budget - 1);
+        multibyte.push_str(&"🚀".repeat(64));
+        assert!(multibyte.len() > MAX_SAVED_SQL_BYTES);
+
+        let capped = cap_sql_draft(&multibyte);
+        assert!(capped.len() <= MAX_SAVED_SQL_BYTES);
+        assert!(capped.ends_with(SQL_TRUNCATION_MARKER));
+        assert!(capped.starts_with(&"x".repeat(budget - 1)));
+        assert!(!capped.contains('🚀'));
+    }
+
+    #[test]
+    fn session_store_caps_per_tab_sql_on_save() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workspace_state.json");
+        let store = SessionStore::new(path);
+        let huge_sql = format!("SELECT '{}'", "é".repeat(MAX_SAVED_SQL_BYTES));
+        let session = WorkspaceSession {
+            tabs: vec![SavedTab::Sql {
+                tab_id: Some(Uuid::new_v4()),
+                connection_id: Uuid::new_v4(),
+                ordinal: 1,
+                database: None,
+                text: huge_sql,
+                table_source: None,
+            }],
+            active_tab: Some(0),
+            ..WorkspaceSession::default()
+        };
+        store.save(1, &session).expect("capped save succeeds");
+        let LoadOutcome::Loaded(loaded) = store.load() else {
+            panic!("expected loaded session");
+        };
+        let SavedTab::Sql { text, .. } = &loaded.tabs[0] else {
+            panic!("expected sql tab");
+        };
+        assert!(text.len() <= MAX_SAVED_SQL_BYTES);
+        assert!(text.ends_with(SQL_TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn session_store_rejects_oversized_session_on_save_and_load() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workspace_state.json");
+        let store = SessionStore::new(path.clone());
+
+        let valid = sample_session();
+        store.save(1, &valid).expect("seed valid session");
+        let valid_bytes = std::fs::read(&path).expect("read valid bytes");
+
+        // 36 tabs of 128 KiB each exceeds the 4 MiB total serialized session cap.
+        let tabs: Vec<SavedTab> = (0..36)
+            .map(|i| SavedTab::Sql {
+                tab_id: Some(Uuid::new_v4()),
+                connection_id: Uuid::new_v4(),
+                ordinal: i,
+                database: None,
+                text: "a".repeat(MAX_SAVED_SQL_BYTES),
+                table_source: None,
+            })
+            .collect();
+        let too_large = WorkspaceSession {
+            tabs,
+            ..WorkspaceSession::default()
+        };
+        let err = store
+            .save(2, &too_large)
+            .expect_err("oversized session must fail save");
+        assert!(
+            matches!(err, CoreError::InvalidConfig(_)),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("valid session preserved"),
+            valid_bytes
+        );
+
+        // An oversized file on disk is rejected without reading or quarantining it.
+        std::fs::write(&path, vec![b' '; (MAX_SESSION_FILE_BYTES + 1) as usize])
+            .expect("write oversized file");
+        assert_eq!(store.load(), LoadOutcome::Oversized);
+        assert!(path.exists());
+        assert!(!dir.path().join("workspace_state.json.corrupt").exists());
+    }
+
+    #[test]
+    fn legacy_sql_tab_without_tab_id_and_notice_flag_round_trip() {
+        let conn_id = Uuid::new_v4();
+        let legacy_json = serde_json::json!({
+            "version": SESSION_VERSION,
+            "tabs": [{
+                "kind": "sql",
+                "connection_id": conn_id,
+                "ordinal": 1,
+                "database": "app",
+                "text": "SELECT 1"
+            }],
+            "active_tab": 0
+        })
+        .to_string();
+        let legacy: WorkspaceSession = serde_json::from_str(&legacy_json).expect("decode legacy");
+        assert!(!legacy.sql_draft_notice_shown);
+        assert!(matches!(
+            &legacy.tabs[0],
+            SavedTab::Sql {
+                tab_id: None,
+                connection_id,
+                ordinal: 1,
+                ..
+            } if *connection_id == conn_id
+        ));
+
+        let stable_id = Uuid::new_v4();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = SessionStore::new(dir.path().join("workspace_state.json"));
+        let session = WorkspaceSession {
+            tabs: vec![SavedTab::Sql {
+                tab_id: Some(stable_id),
+                connection_id: conn_id,
+                ordinal: 1,
+                database: Some("app".to_string()),
+                text: "SELECT 1".to_string(),
+                table_source: None,
+            }],
+            active_tab: Some(0),
+            sql_draft_notice_shown: true,
+            ..WorkspaceSession::default()
+        };
+        store.save(1, &session).expect("save session");
+        let LoadOutcome::Loaded(loaded) = store.load() else {
+            panic!("expected loaded session");
+        };
+        assert!(loaded.sql_draft_notice_shown);
+        assert!(matches!(
+            &loaded.tabs[0],
+            SavedTab::Sql {
+                tab_id: Some(id),
+                ..
+            } if *id == stable_id
+        ));
+    }
+
+    #[test]
+    fn restore_plan_regenerates_duplicate_sql_tab_ids() {
+        let postgres = profile(ServiceKind::Postgres);
+        let providers = registry(&[ServiceKind::Postgres]);
+        let dup_id = Uuid::new_v4();
+        let unique_id = Uuid::new_v4();
+        let session = WorkspaceSession {
+            tabs: vec![
+                SavedTab::Sql {
+                    tab_id: Some(dup_id),
+                    connection_id: postgres.id,
+                    ordinal: 1,
+                    database: None,
+                    text: "SELECT 1".to_string(),
+                    table_source: None,
+                },
+                SavedTab::Sql {
+                    tab_id: Some(unique_id),
+                    connection_id: postgres.id,
+                    ordinal: 2,
+                    database: None,
+                    text: "SELECT 2".to_string(),
+                    table_source: None,
+                },
+                SavedTab::Sql {
+                    tab_id: Some(dup_id),
+                    connection_id: postgres.id,
+                    ordinal: 3,
+                    database: None,
+                    text: "SELECT 3".to_string(),
+                    table_source: None,
+                },
+            ],
+            active_tab: Some(0),
+            ..WorkspaceSession::default()
+        };
+
+        let (tabs, active) = restore_plan(&session, &[postgres], &providers);
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(active, Some(0));
+
+        let ids: Vec<Uuid> = tabs
+            .iter()
+            .map(|tab| match tab {
+                SavedTab::Sql {
+                    tab_id: Some(id), ..
+                } => *id,
+                other => panic!("expected sql tab with Some(tab_id), got {other:?}"),
+            })
+            .collect();
+        assert_eq!(ids[0], dup_id, "first duplicate retains its saved id");
+        assert_eq!(ids[1], unique_id, "non-duplicate id remains unchanged");
+        assert_ne!(ids[2], dup_id, "duplicate tab must receive a fresh id");
+        assert_ne!(ids[2], unique_id, "regenerated id must not collide");
+        let unique_set: std::collections::HashSet<Uuid> = ids.into_iter().collect();
+        assert_eq!(unique_set.len(), 3, "all restored SQL tab IDs are unique");
+    }
+
+    #[test]
+    fn restore_plan_skips_forward_reserved_ids_when_regenerating_duplicates() {
+        let postgres = profile(ServiceKind::Postgres);
+        let providers = registry(&[ServiceKind::Postgres]);
+        let id_a = Uuid::new_v4();
+        let id_b = Uuid::new_v4();
+        let id_c = Uuid::new_v4();
+        let session = WorkspaceSession {
+            tabs: vec![
+                SavedTab::Sql {
+                    tab_id: Some(id_a),
+                    connection_id: postgres.id,
+                    ordinal: 1,
+                    database: None,
+                    text: "SELECT 1".to_string(),
+                    table_source: None,
+                },
+                SavedTab::Sql {
+                    tab_id: Some(id_a),
+                    connection_id: postgres.id,
+                    ordinal: 2,
+                    database: None,
+                    text: "SELECT 2".to_string(),
+                    table_source: None,
+                },
+                SavedTab::Sql {
+                    tab_id: Some(id_b),
+                    connection_id: postgres.id,
+                    ordinal: 3,
+                    database: None,
+                    text: "SELECT 3".to_string(),
+                    table_source: None,
+                },
+            ],
+            active_tab: Some(0),
+            ..WorkspaceSession::default()
+        };
+
+        // First candidate collides with forward tab 3 (`id_b`), second collides with tab 1 (`id_a`).
+        let mut candidates = vec![id_b, id_a, id_c].into_iter();
+        let (tabs, _) = super::restore_plan_with_id_gen(&session, &[postgres], &providers, || {
+            candidates.next().expect("unused candidate id")
+        });
+        let ids: Vec<Uuid> = tabs
+            .iter()
+            .map(|tab| match tab {
+                SavedTab::Sql {
+                    tab_id: Some(id), ..
+                } => *id,
+                other => panic!("expected sql tab with Some(tab_id), got {other:?}"),
+            })
+            .collect();
+        assert_eq!(ids, vec![id_a, id_c, id_b]);
+        assert!(candidates.next().is_none());
     }
 }

@@ -7,6 +7,7 @@
 pub mod agent;
 pub mod ai;
 pub mod conn_uri;
+pub mod csv_import;
 pub mod diagram;
 pub mod document;
 pub mod error;
@@ -43,16 +44,23 @@ pub use ai::{
     MAX_ROWS_TO_MODEL_CAP, SqlAssistMode, SqlAssistRequest, SqlAssistResponse,
 };
 pub use conn_uri::{ParsedConnectionUri, UriParseError, parse_connection_uri};
+pub use csv_import::{
+    CsvImportPreview, InferredColumn, InferredSqlType, MAX_CSV_COLUMNS, MAX_CSV_PREVIEW_BYTES,
+    MAX_CSV_SAMPLE_ROWS, build_create_table_ddl, detect_delimiter, preview_csv_file,
+    preview_csv_from_reader,
+};
 pub use diagram::{
     DiagramColumn, DiagramRelation, DiagramSchema, DiagramScope, DiagramTable, MAX_DIAGRAM_TABLES,
-    TableId,
+    TableId, to_mermaid,
 };
 pub use document::{
     CollectionIndexInfo, CollectionRef, CollectionType, DocumentAggregateRequest,
     DocumentFindRequest, DocumentPage, DocumentProvider, DocumentRow, pipeline_is_write,
 };
 pub use error::{CoreError, CoreResult};
-pub use export::{CsvOptions, cell_to_json, csv_field, hex_bytes, write_csv, write_json};
+pub use export::{
+    CsvOptions, cell_to_json, csv_field, hex_bytes, neutralize_formula, write_csv, write_json,
+};
 pub use import::{ImportReport, ImportedConnection, SkippedConnection};
 pub use log_level::LogLevel;
 pub use mcp_config::{
@@ -84,8 +92,11 @@ pub use provider::{
     RoutineRef, SequenceRef, SqlProvider, TableRef, TabularResult, TriggerOutcome, ensure_writable,
 };
 pub use query_history::{
-    HISTORY_SCHEMA_VERSION, MAX_HISTORY_ENTRIES, MAX_SQL_BYTES, QueryHistoryEntry,
-    QueryHistoryStore, QueryStatus, SavedQuery, now_epoch_ms, sanitize_sql,
+    HISTORY_SCHEMA_VERSION, MAX_FOLDER_CHARS, MAX_HISTORY_ENTRIES, MAX_SAVED_QUERY_NAME_CHARS,
+    MAX_SQL_BYTES, MAX_TAG_CHARS, MAX_TAGS_PER_QUERY, QueryHistoryEntry, QueryHistoryStore,
+    QueryStatus, SavedQuery, SavedQueryFilter, canonicalize_folder_against_existing,
+    collect_folders, collect_tags, filter_saved_queries, normalize_folder, normalize_tags,
+    now_epoch_ms, parse_tags_input, sanitize_sql,
 };
 pub use redact::{is_sensitive_name, redact_secrets};
 pub use resource::{

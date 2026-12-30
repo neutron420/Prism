@@ -13,9 +13,10 @@ use std::sync::Arc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel as DockPanel, PanelEvent, TitleStyle};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, Theme, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, Theme, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -27,6 +28,7 @@ use uuid::Uuid;
 
 use crate::connection_color;
 use crate::connections::{ConnectionEvent, ConnectionManager, ConnectionStatus};
+use crate::graph::er_export::{MAX_PNG_EXPORT_DIMENSION, rasterize_svg_to_png, render_er_svg};
 use crate::graph::er_layout::{
     ER_CARD_W, ER_COLLAPSED_COLS, ER_HEADER_H, ER_ROW_H, card_height, layout_er_diagram,
 };
@@ -111,6 +113,7 @@ pub struct DiagramPanel {
     search_input: Entity<InputState>,
     search_matches: Vec<TableId>,
     search_cursor: usize,
+    export_notice: Option<(String, bool)>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -155,6 +158,7 @@ impl DiagramPanel {
             search_input: search_input.clone(),
             search_matches: Vec::new(),
             search_cursor: 0,
+            export_notice: None,
             focus_handle,
             _subscriptions: Vec::new(),
         };
@@ -259,6 +263,109 @@ impl DiagramPanel {
             DiagramLoadState::Ready(schema) => Some(schema.clone()),
             DiagramLoadState::Loading | DiagramLoadState::Error(_) => None,
         }
+    }
+
+    /// Generates deterministic Mermaid `erDiagram` text for the currently loaded schema.
+    pub fn export_mermaid(&self) -> Option<String> {
+        self.schema()
+            .filter(|schema| !schema.tables.is_empty())
+            .map(|schema| prism_core::to_mermaid(&schema))
+    }
+
+    /// Generates standalone SVG text using the panel's current card positions and expansion set.
+    pub fn export_svg(&self) -> Option<String> {
+        self.schema()
+            .filter(|schema| !schema.tables.is_empty())
+            .map(|schema| render_er_svg(&schema, &self.positions, &self.expanded_tables))
+    }
+
+    /// Copies Mermaid syntax for the active diagram to the clipboard.
+    pub fn copy_mermaid(&mut self, cx: &mut Context<Self>) {
+        let Some(mermaid) = self.export_mermaid() else {
+            self.export_notice = Some(("No diagram tables to export".to_string(), true));
+            cx.notify();
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(mermaid));
+        self.export_notice = Some(("Copied Mermaid to clipboard".to_string(), false));
+        cx.notify();
+    }
+
+    fn export_suggested_name(&self, ext: &str) -> String {
+        let raw = self.diagram_title();
+        let mut stem = String::with_capacity(raw.len());
+        for ch in raw.chars() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                stem.push(ch);
+            } else {
+                stem.push('_');
+            }
+        }
+        let stem = stem.trim_matches('_');
+        let stem = if stem.is_empty() { "diagram" } else { stem };
+        format!("{stem}.{ext}")
+    }
+
+    fn export_diagram(&mut self, kind: &'static str, cx: &mut Context<Self>) {
+        let Some(schema) = self.schema().filter(|s| !s.tables.is_empty()) else {
+            self.export_notice = Some(("No diagram tables to export".to_string(), true));
+            cx.notify();
+            return;
+        };
+        let (ext, label) = match kind {
+            "mermaid" => ("mmd", "Mermaid"),
+            "svg" => ("svg", "SVG"),
+            _ => ("png", "PNG"),
+        };
+        let suggested = self.export_suggested_name(ext);
+        let dir = directories::UserDirs::new()
+            .and_then(|dirs| dirs.download_dir().map(std::path::Path::to_path_buf))
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let receiver = cx.prompt_for_new_path(&dir, Some(&suggested));
+        let positions = self.positions.clone();
+        let expanded = self.expanded_tables.clone();
+
+        cx.spawn(async move |this, cx| {
+            let path = match receiver.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.export_notice =
+                            Some((format!("Could not open file picker: {err}"), true));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let write_task = this.update(cx, |_, cx| {
+                runtime::spawn_blocking_io(cx, move || {
+                    let bytes = match kind {
+                        "mermaid" => prism_core::to_mermaid(&schema).into_bytes(),
+                        "svg" => render_er_svg(&schema, &positions, &expanded).into_bytes(),
+                        _ => {
+                            let svg = render_er_svg(&schema, &positions, &expanded);
+                            rasterize_svg_to_png(&svg, MAX_PNG_EXPORT_DIMENSION)
+                                .map_err(prism_core::CoreError::Internal)?
+                        }
+                    };
+                    std::fs::write(&path, bytes).map_err(prism_core::CoreError::from)
+                })
+            });
+            let Ok(write_task) = write_task else {
+                return;
+            };
+            let outcome = write_task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.export_notice = Some(match outcome {
+                    Ok(()) => (format!("Exported {label}"), false),
+                    Err(err) => (format!("{label} export failed: {err}"), true),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// `schema.name` title of the diagram tab.
@@ -713,10 +820,62 @@ impl DiagramPanel {
             .text_color(theme.muted_foreground)
             .child(scope_badge_text(&self.scope));
 
+        let can_export = self
+            .schema()
+            .is_some_and(|schema| !schema.tables.is_empty());
+        let entity = cx.entity().downgrade();
+        let export_btn = Button::new("diagram-export")
+            .xsmall()
+            .outline()
+            .debug_selector(|| "diagram-export".to_string())
+            .icon(Icon::from(Lucide::Download).xsmall())
+            .label("Export")
+            .tooltip("Export diagram (Mermaid, SVG, PNG)")
+            .disabled(!can_export)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let copy_entity = entity.clone();
+                let mmd_entity = entity.clone();
+                let svg_entity = entity.clone();
+                let png_entity = entity.clone();
+                menu.min_w(px(190.))
+                    .item(
+                        PopupMenuItem::new("Copy Mermaid").on_click(move |_, _, cx| {
+                            let _ = copy_entity.update(cx, |this, cx| this.copy_mermaid(cx));
+                        }),
+                    )
+                    .item(PopupMenuItem::separator())
+                    .item(
+                        PopupMenuItem::new("Export Mermaid (.mmd)…").on_click(move |_, _, cx| {
+                            let _ = mmd_entity
+                                .update(cx, |this, cx| this.export_diagram("mermaid", cx));
+                        }),
+                    )
+                    .item(PopupMenuItem::new("Export SVG…").on_click(move |_, _, cx| {
+                        let _ = svg_entity.update(cx, |this, cx| this.export_diagram("svg", cx));
+                    }))
+                    .item(PopupMenuItem::new("Export PNG…").on_click(move |_, _, cx| {
+                        let _ = png_entity.update(cx, |this, cx| this.export_diagram("png", cx));
+                    }))
+            });
+
         let mut summary = h_flex()
             .flex_shrink_0()
             .items_center()
             .gap_2()
+            .when_some(self.export_notice.clone(), |row, (msg, is_err)| {
+                row.child(
+                    div()
+                        .id("diagram-export-notice")
+                        .text_xs()
+                        .text_color(if is_err {
+                            theme.danger
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .child(msg),
+                )
+            })
+            .child(export_btn)
             .child(scope_badge);
         if let DiagramLoadState::Ready(schema) = &self.load_state {
             summary = summary.child(

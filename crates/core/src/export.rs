@@ -25,6 +25,10 @@ pub struct CsvOptions {
     pub bom: bool,
     /// Whether rows are terminated with CRLF instead of LF.
     pub crlf: bool,
+    /// Whether to prefix formula-leading values (`=`, `+`, `-`, `@`, tab, CR) with `'`.
+    ///
+    /// Defaults to `false` so exports stay verbatim unless spreadsheet safety is opted in.
+    pub escape_formulas: bool,
 }
 
 impl Default for CsvOptions {
@@ -34,7 +38,23 @@ impl Default for CsvOptions {
             null_as: String::new(),
             bom: false,
             crlf: true,
+            escape_formulas: false,
         }
+    }
+}
+
+/// Prefixes spreadsheet formula-leading values with `'` to neutralize CSV formula injection.
+pub fn neutralize_formula(value: &str) -> Cow<'_, str> {
+    if matches!(
+        value.chars().next(),
+        Some('=' | '+' | '-' | '@' | '\t' | '\r')
+    ) {
+        let mut out = String::with_capacity(value.len() + 1);
+        out.push('\'');
+        out.push_str(value);
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(value)
     }
 }
 
@@ -103,7 +123,12 @@ pub fn write_csv<W: Write>(
         if index > 0 {
             writer.write_all(&delimiter)?;
         }
-        writer.write_all(csv_field(&column.name, options.delimiter).as_bytes())?;
+        let header = if options.escape_formulas {
+            neutralize_formula(&column.name)
+        } else {
+            Cow::Borrowed(column.name.as_str())
+        };
+        writer.write_all(csv_field(&header, options.delimiter).as_bytes())?;
     }
     writer.write_all(newline)?;
 
@@ -117,7 +142,12 @@ pub fn write_csv<W: Write>(
                 Some(CellValue::Bytes(bytes)) => hex_bytes(bytes),
                 Some(value) => value.to_string(),
             };
-            writer.write_all(csv_field(&text, options.delimiter).as_bytes())?;
+            let cell = if options.escape_formulas {
+                neutralize_formula(&text)
+            } else {
+                Cow::Borrowed(text.as_str())
+            };
+            writer.write_all(csv_field(&cell, options.delimiter).as_bytes())?;
         }
         writer.write_all(newline)?;
     }
@@ -243,6 +273,33 @@ mod tests {
         assert_eq!(options.null_as, "");
         assert!(!options.bom);
         assert!(options.crlf);
+        assert!(!options.escape_formulas);
+    }
+
+    #[test]
+    fn csv_formula_protection_is_opt_in_and_neutralizes_dangerous_prefixes() {
+        let result = TabularResult::new(
+            vec![ColumnMeta::new("=hdr"), ColumnMeta::new("val")],
+            vec![
+                vec![text("=1+1"), text("+cmd")],
+                vec![text("-5"), text("@SUM(A1)")],
+                vec![text("plain"), CellValue::Null],
+            ],
+        );
+        let raw = csv_out(&result, &CsvOptions::default());
+        assert_eq!(raw, "=hdr,val\r\n=1+1,+cmd\r\n-5,@SUM(A1)\r\nplain,\r\n");
+
+        let safe = csv_out(
+            &result,
+            &CsvOptions {
+                escape_formulas: true,
+                ..CsvOptions::default()
+            },
+        );
+        assert_eq!(
+            safe,
+            "'=hdr,val\r\n'=1+1,'+cmd\r\n'-5,'@SUM(A1)\r\nplain,\r\n"
+        );
     }
 
     #[test]

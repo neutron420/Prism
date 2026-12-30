@@ -28,9 +28,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use prism_core::{
-    AgentFocus, AuthMethod, CollectionType, ConnectionProfile, CoreResult, DiagramScope,
-    Environment, LogTarget, ProviderRegistry, ResourceKind, ResourceRef, ServiceKind, ShellContext,
-    TableRef,
+    AgentFocus, AuthMethod, CollectionType, ConnectionProfile, CoreResult, DiagramScope, Dialect,
+    Environment, LogTarget, McpClientTarget, ProviderRegistry, QueryHistoryEntry, ResourceKind,
+    ResourceRef, SavedQuery, ServiceKind, ShellContext, TableRef, render_mcp_config,
 };
 use prism_terminal::{prepare_external_shell, sweep_stale_sessions};
 use uuid::Uuid;
@@ -600,6 +600,8 @@ pub struct WorkspaceView {
     copilot_animating: Option<CopilotAnim>,
     /// Where the SQL console result pane is docked relative to the editor.
     sql_result_orientation: ResultSplitOrientation,
+    /// Whether the one-time notice about locally stored SQL drafts has been shown.
+    sql_draft_notice_shown: bool,
     session_store: Option<Arc<SessionStore>>,
     session_phase: SessionPhase,
     loaded_session: Option<LoadOutcome>,
@@ -862,6 +864,7 @@ impl WorkspaceView {
             copilot_anim_seq: 0,
             copilot_animating: None,
             sql_result_orientation: ResultSplitOrientation::default(),
+            sql_draft_notice_shown: false,
             session_store,
             session_phase,
             loaded_session: None,
@@ -998,6 +1001,7 @@ impl WorkspaceView {
             },
             sql_result_orientation: self.sql_result_orientation,
             window: self.window_bounds,
+            sql_draft_notice_shown: self.sql_draft_notice_shown,
         }
     }
 
@@ -1062,12 +1066,24 @@ impl WorkspaceView {
                 self.session_phase = SessionPhase::Disabled;
                 return;
             }
+            LoadOutcome::Oversized => {
+                self.session_phase = SessionPhase::Disabled;
+                let message = StatusMessage::error(format!(
+                    "Workspace session exceeded {} MiB and was not loaded.",
+                    crate::session::MAX_SESSION_FILE_BYTES / (1024 * 1024)
+                ));
+                self.profiles
+                    .update(cx, |model, cx| model.set_status(message, cx));
+                return;
+            }
             LoadOutcome::Missing | LoadOutcome::Corrupt => {
                 self.session_phase = SessionPhase::Active;
                 return;
             }
             LoadOutcome::Loaded(session) => session,
         };
+
+        self.sql_draft_notice_shown = session.sql_draft_notice_shown;
 
         self.sidebar_collapsed = session.sidebar.collapsed;
         if let Some(width) = session.sidebar.width {
@@ -1144,6 +1160,7 @@ impl WorkspaceView {
             let window = &mut *window;
             match tab {
                 SavedTab::Sql {
+                    tab_id,
                     ordinal,
                     database,
                     text,
@@ -1164,6 +1181,7 @@ impl WorkspaceView {
                     let panel_connections = self.connections.clone();
                     let panel = cx.new(|cx| {
                         SqlPanel::restored(
+                            tab_id,
                             panel_profile,
                             panel_profiles,
                             panel_connections,
@@ -1366,9 +1384,42 @@ impl WorkspaceView {
         *self
             .last_saved_session
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((0, snapshot));
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((0, snapshot.clone()));
         self.session_phase = SessionPhase::Active;
+        if self.maybe_show_sql_draft_notice(&snapshot, cx) {
+            self.mark_session_dirty(cx);
+        }
         cx.notify();
+    }
+
+    /// Shows a one-time status notice when unsaved SQL drafts are persisted locally.
+    fn maybe_show_sql_draft_notice(
+        &mut self,
+        snapshot: &WorkspaceSession,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.session_store.is_none() || self.sql_draft_notice_shown {
+            return false;
+        }
+        let has_sql_draft = snapshot
+            .tabs
+            .iter()
+            .any(|tab| matches!(tab, SavedTab::Sql { text, .. } if !text.trim().is_empty()));
+        if !has_sql_draft {
+            return false;
+        }
+        self.sql_draft_notice_shown = true;
+        self.profiles.update(cx, |model, cx| {
+            model.set_status(
+                StatusMessage::success(
+                    "Unsaved SQL drafts are stored in the local workspace session file (max 128 \
+                     KiB/tab). On Unix, the file is restricted to owner-only permissions. Drafts \
+                     may contain sensitive text; connection credentials are never stored here.",
+                ),
+                cx,
+            );
+        });
+        true
     }
 
     /// Schedules a debounced background save of the workspace session.
@@ -1394,7 +1445,10 @@ impl WorkspaceView {
                 let Some(store) = this.session_store.clone() else {
                     return;
                 };
-                let snapshot = this.snapshot_session(cx);
+                let mut snapshot = this.snapshot_session(cx);
+                if this.maybe_show_sql_draft_notice(&snapshot, cx) {
+                    snapshot.sql_draft_notice_shown = true;
+                }
                 if this.last_saved_is(&snapshot) {
                     return;
                 }
@@ -3284,19 +3338,65 @@ impl WorkspaceView {
         dialogs::open_edit_connection_dialog(profile, self.profiles.clone(), window, cx);
     }
 
-    fn open_command_palette_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn active_diagram_panel(&self, cx: &App) -> Option<Entity<DiagramPanel>> {
+        let active_panel = self.center_tabs(None, cx).1?;
+        self.diagram_panels
+            .values()
+            .find(|tab| tab.panel_id() == active_panel)
+            .and_then(|tab| match &tab.panel {
+                OpenPanel::Diagram(panel) => Some(panel.clone()),
+                _ => None,
+            })
+    }
+
+    fn active_sql_context(&self, cx: &App) -> Option<(Uuid, Dialect)> {
+        let active_panel = self.center_tabs(None, cx).1;
+        let entry = active_panel
+            .and_then(|panel_id| {
+                self.consoles
+                    .iter()
+                    .find(|entry| entry.value.panel_id == panel_id)
+            })
+            .or_else(|| self.consoles.most_recent_any())?;
+        let dialect = match entry.value.panel.read(cx).profile().kind {
+            ServiceKind::Mssql => Dialect::TSql,
+            ServiceKind::Sqlite => Dialect::Sqlite,
+            ServiceKind::MySql => Dialect::MySql,
+            _ => Dialect::Postgres,
+        };
+        Some((entry.connection_id, dialect))
+    }
+
+    fn build_command_palette_items(
+        &self,
+        saved_queries: &[SavedQuery],
+        history_entries: &[QueryHistoryEntry],
+        cx: &App,
+    ) -> Vec<dialogs::PaletteItem> {
         let mut items = vec![
             dialogs::PaletteItem {
                 title: "New Connection".to_string(),
                 subtitle: "Ctrl+N".to_string(),
+                search_keywords: String::new(),
                 category: dialogs::PaletteCategory::Action,
                 service_kind: None,
                 environment: None,
                 payload: dialogs::PalettePayload::Action("new_connection"),
             },
             dialogs::PaletteItem {
+                title: "Import Connection URI…".to_string(),
+                subtitle: "Paste PostgreSQL, MySQL, MSSQL, Redis, MongoDB, or SQLite URI"
+                    .to_string(),
+                search_keywords: "uri paste connection string url".to_string(),
+                category: dialogs::PaletteCategory::Action,
+                service_kind: None,
+                environment: None,
+                payload: dialogs::PalettePayload::Action("import_uri"),
+            },
+            dialogs::PaletteItem {
                 title: "New Query Console".to_string(),
                 subtitle: "Ctrl+Shift+Q".to_string(),
+                search_keywords: String::new(),
                 category: dialogs::PaletteCategory::Action,
                 service_kind: None,
                 environment: None,
@@ -3305,14 +3405,53 @@ impl WorkspaceView {
             dialogs::PaletteItem {
                 title: "Query History".to_string(),
                 subtitle: "Search, pin, or re-run redacted SQL history".to_string(),
+                search_keywords: "saved queries library".to_string(),
                 category: dialogs::PaletteCategory::Action,
                 service_kind: None,
                 environment: None,
                 payload: dialogs::PalettePayload::Action("query_history"),
             },
             dialogs::PaletteItem {
+                title: "CSV Import Preview…".to_string(),
+                subtitle: "Review-only CREATE TABLE DDL generator (never auto-runs)".to_string(),
+                search_keywords: "csv import ddl create table preview".to_string(),
+                category: dialogs::PaletteCategory::Action,
+                service_kind: None,
+                environment: None,
+                payload: dialogs::PalettePayload::Action("csv_import_preview"),
+            },
+            dialogs::PaletteItem {
+                title: "Export ER Diagram (Mermaid)".to_string(),
+                subtitle: "Copy active ER diagram as Mermaid to clipboard".to_string(),
+                search_keywords: "diagram er mermaid export copy".to_string(),
+                category: dialogs::PaletteCategory::Action,
+                service_kind: None,
+                environment: None,
+                payload: dialogs::PalettePayload::Action("export_diagram_mermaid"),
+            },
+            dialogs::PaletteItem {
+                title: "Copy MCP Config".to_string(),
+                subtitle: "Read-only Claude Desktop stdio config (no embedded secrets)".to_string(),
+                search_keywords: "mcp claude copy config stdio".to_string(),
+                category: dialogs::PaletteCategory::Action,
+                service_kind: None,
+                environment: None,
+                payload: dialogs::PalettePayload::Action("copy_mcp_config"),
+            },
+            dialogs::PaletteItem {
+                title: "Switch AI Provider / Settings…".to_string(),
+                subtitle: "Open AI Settings (no secrets shown)".to_string(),
+                search_keywords: "ai provider model openai anthropic gemini ollama codex claude"
+                    .to_string(),
+                category: dialogs::PaletteCategory::Action,
+                service_kind: None,
+                environment: None,
+                payload: dialogs::PalettePayload::Action("switch_ai_provider"),
+            },
+            dialogs::PaletteItem {
                 title: "Import from DBeaver…".to_string(),
                 subtitle: "Local workspace or .dbp archive".to_string(),
+                search_keywords: String::new(),
                 category: dialogs::PaletteCategory::Action,
                 service_kind: None,
                 environment: None,
@@ -3321,6 +3460,7 @@ impl WorkspaceView {
             dialogs::PaletteItem {
                 title: "Import from DataGrip…".to_string(),
                 subtitle: "dataSources.xml or clipboard".to_string(),
+                search_keywords: String::new(),
                 category: dialogs::PaletteCategory::Action,
                 service_kind: None,
                 environment: None,
@@ -3329,6 +3469,7 @@ impl WorkspaceView {
             dialogs::PaletteItem {
                 title: "Toggle Sidebar".to_string(),
                 subtitle: "Ctrl+B".to_string(),
+                search_keywords: String::new(),
                 category: dialogs::PaletteCategory::Action,
                 service_kind: None,
                 environment: None,
@@ -3337,6 +3478,7 @@ impl WorkspaceView {
             dialogs::PaletteItem {
                 title: "Toggle Copilot".to_string(),
                 subtitle: "Ctrl+Shift+I".to_string(),
+                search_keywords: String::new(),
                 category: dialogs::PaletteCategory::Action,
                 service_kind: None,
                 environment: None,
@@ -3345,6 +3487,7 @@ impl WorkspaceView {
             dialogs::PaletteItem {
                 title: "Toggle Light / Dark Theme".to_string(),
                 subtitle: "Ctrl+Shift+T".to_string(),
+                search_keywords: String::new(),
                 category: dialogs::PaletteCategory::Action,
                 service_kind: None,
                 environment: None,
@@ -3352,7 +3495,8 @@ impl WorkspaceView {
             },
         ];
 
-        for profile in self.profiles.read(cx).profiles.clone() {
+        let profiles = self.profiles.read(cx);
+        for profile in profiles.profiles.clone() {
             let subtitle = match profile.port {
                 Some(port) => format!("{} · {}:{}", profile.kind.label(), profile.host, port),
                 None => format!("{} · {}", profile.kind.label(), profile.host),
@@ -3360,6 +3504,7 @@ impl WorkspaceView {
             items.push(dialogs::PaletteItem {
                 title: profile.name,
                 subtitle,
+                search_keywords: String::new(),
                 category: dialogs::PaletteCategory::Connection,
                 service_kind: Some(profile.kind),
                 environment: Some(profile.environment),
@@ -3367,29 +3512,78 @@ impl WorkspaceView {
             });
         }
 
-        if let Ok(store) = prism_core::QueryHistoryStore::open_default() {
-            for entry in store.list().unwrap_or_default().into_iter().take(25) {
-                let preview: String = entry
-                    .sql
-                    .lines()
-                    .take(2)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(100)
-                    .collect();
-                items.push(dialogs::PaletteItem {
-                    title: preview,
-                    subtitle: entry.connection_name,
-                    category: dialogs::PaletteCategory::Query,
-                    service_kind: Some(entry.service_kind),
-                    environment: Some(entry.environment),
-                    payload: dialogs::PalettePayload::Query {
-                        connection_id: Some(entry.connection_id),
-                        sql: entry.sql,
-                    },
-                });
+        for saved in saved_queries.iter().take(200) {
+            let preview: String = saved
+                .sql
+                .lines()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(80)
+                .collect();
+            let mut parts = Vec::new();
+            if let Some(folder) = saved.folder.as_deref().filter(|f| !f.is_empty()) {
+                parts.push(folder.to_string());
             }
+            if !saved.tags.is_empty() {
+                parts.push(
+                    saved
+                        .tags
+                        .iter()
+                        .map(|tag| format!("#{tag}"))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
+            if !preview.is_empty() {
+                parts.push(preview);
+            }
+            let environment = saved
+                .connection_id
+                .and_then(|id| profiles.profile(id))
+                .map(|profile| profile.environment);
+            items.push(dialogs::PaletteItem {
+                title: saved.name.clone(),
+                subtitle: parts.join(" · "),
+                search_keywords: format!(
+                    "{} {} {}",
+                    saved.folder.as_deref().unwrap_or(""),
+                    saved.tags.join(" "),
+                    saved.sql
+                ),
+                category: dialogs::PaletteCategory::SavedQuery,
+                service_kind: Some(saved.service_kind),
+                environment,
+                payload: dialogs::PalettePayload::Query {
+                    connection_id: saved.connection_id,
+                    sql: saved.sql.clone(),
+                },
+            });
+        }
+
+        for entry in history_entries.iter().take(25) {
+            let preview: String = entry
+                .sql
+                .lines()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(100)
+                .collect();
+            items.push(dialogs::PaletteItem {
+                title: preview,
+                subtitle: entry.connection_name.clone(),
+                search_keywords: entry.sql.clone(),
+                category: dialogs::PaletteCategory::Query,
+                service_kind: Some(entry.service_kind),
+                environment: Some(entry.environment),
+                payload: dialogs::PalettePayload::Query {
+                    connection_id: Some(entry.connection_id),
+                    sql: entry.sql.clone(),
+                },
+            });
         }
 
         for entry in theme::list_themes() {
@@ -3400,12 +3594,137 @@ impl WorkspaceView {
                 } else {
                     "Built-in theme".to_string()
                 },
+                search_keywords: String::new(),
                 category: dialogs::PaletteCategory::Theme,
                 service_kind: None,
                 environment: None,
                 payload: dialogs::PalettePayload::Theme(entry.id),
             });
         }
+
+        items
+    }
+
+    fn execute_command_palette_action(
+        &mut self,
+        action: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            "new_connection" => self.open_service_picker(window, cx),
+            "import_uri" => dialogs::open_new_connection_dialog_focus_uri(
+                ServiceKind::Postgres,
+                self.profiles.clone(),
+                window,
+                cx,
+            ),
+            "new_console" => self.new_query_console(window, cx),
+            "csv_import_preview" => {
+                let (conn_id, dialect) = self
+                    .active_sql_context(cx)
+                    .map(|(id, dialect)| (Some(id), dialect))
+                    .unwrap_or((None, Dialect::Postgres));
+                let workspace = cx.entity().downgrade();
+                dialogs::open_csv_import_dialog(
+                    dialect,
+                    move |ddl, window, cx| {
+                        let _ = workspace.update(cx, |this, cx| {
+                            this.open_command_palette_query(conn_id, ddl, window, cx);
+                        });
+                    },
+                    window,
+                    cx,
+                );
+            }
+            "export_diagram_mermaid" => {
+                if let Some(panel) = self.active_diagram_panel(cx) {
+                    panel.update(cx, |panel, cx| panel.copy_mermaid(cx));
+                    self.profiles.update(cx, |model, cx| {
+                        model.set_status(
+                            StatusMessage::success("Copied ER diagram Mermaid to clipboard."),
+                            cx,
+                        );
+                    });
+                } else {
+                    self.profiles.update(cx, |model, cx| {
+                        model.set_status(
+                            StatusMessage::error("Open an ER diagram tab first to export Mermaid."),
+                            cx,
+                        );
+                    });
+                }
+                cx.notify();
+            }
+            "copy_mcp_config" => {
+                let env = self
+                    .active_copilot_context(cx)
+                    .0
+                    .unwrap_or(Environment::Dev);
+                let exe_path = dialogs::ai_settings_dialog::default_prism_exe_path();
+                match render_mcp_config(McpClientTarget::ClaudeDesktop, &exe_path, env) {
+                    Ok(snippet) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(snippet.content));
+                        let msg = if env == Environment::Prod {
+                            "Copied Claude Desktop MCP config (Prod — metadata-only; no row/log reads)."
+                        } else if env == Environment::Test {
+                            "Copied Claude Desktop MCP config (Test — read-only, no secrets embedded)."
+                        } else {
+                            "Copied Claude Desktop MCP config (Dev — read-only, no secrets embedded)."
+                        };
+                        self.profiles.update(cx, |model, cx| {
+                            model.set_status(StatusMessage::success(msg), cx);
+                        });
+                    }
+                    Err(err) => {
+                        self.profiles.update(cx, |model, cx| {
+                            model.set_status(
+                                StatusMessage::error(format!(
+                                    "Could not generate MCP config: {err}"
+                                )),
+                                cx,
+                            );
+                        });
+                    }
+                }
+                cx.notify();
+            }
+            "switch_ai_provider" => self.open_ai_settings_dialog(window, cx),
+            "import_dbeaver" => self.open_dbeaver_import_dialog(window, cx),
+            "import_datagrip" => self.open_datagrip_import_dialog(window, cx),
+            "toggle_sidebar" => self.toggle_sidebar(cx),
+            "toggle_copilot" => self.toggle_copilot(cx),
+            "toggle_theme" => theme::toggle_theme(window, cx),
+            "query_history" => {
+                let ws_insert = cx.entity().downgrade();
+                crate::panels::open_query_history_dialog(
+                    None,
+                    move |sql, window, cx| {
+                        let _ = ws_insert.update(cx, |this, cx| {
+                            this.open_command_palette_query(None, sql, window, cx);
+                        });
+                    },
+                    move |sql, _window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(sql));
+                    },
+                    window,
+                    cx,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn open_command_palette_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Load history and saved queries once on dialog open, never per keystroke.
+        let (saved_queries, history_entries) = match prism_core::QueryHistoryStore::open_default() {
+            Ok(store) => (
+                store.saved_queries().unwrap_or_default(),
+                store.list().unwrap_or_default(),
+            ),
+            Err(_) => (Vec::new(), Vec::new()),
+        };
+        let items = self.build_command_palette_items(&saved_queries, &history_entries, cx);
 
         let workspace = cx.entity().downgrade();
         dialogs::open_command_palette(
@@ -3414,31 +3733,8 @@ impl WorkspaceView {
                 let workspace = workspace.clone();
                 match payload {
                     dialogs::PalettePayload::Action(action) => {
-                        let _ = workspace.update(cx, |this, cx| match action {
-                            "new_connection" => this.open_service_picker(window, cx),
-                            "new_console" => this.new_query_console(window, cx),
-                            "import_dbeaver" => this.open_dbeaver_import_dialog(window, cx),
-                            "import_datagrip" => this.open_datagrip_import_dialog(window, cx),
-                            "toggle_sidebar" => this.toggle_sidebar(cx),
-                            "toggle_copilot" => this.toggle_copilot(cx),
-                            "toggle_theme" => theme::toggle_theme(window, cx),
-                            "query_history" => {
-                                let ws_insert = cx.entity().downgrade();
-                                crate::panels::open_query_history_dialog(
-                                    None,
-                                    move |sql, window, cx| {
-                                        let _ = ws_insert.update(cx, |this, cx| {
-                                            this.open_command_palette_query(None, sql, window, cx);
-                                        });
-                                    },
-                                    move |sql, _window, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(sql));
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }
-                            _ => {}
+                        let _ = workspace.update(cx, |this, cx| {
+                            this.execute_command_palette_action(action, window, cx);
                         });
                     }
                     dialogs::PalettePayload::Connection(id) => {
@@ -3468,14 +3764,37 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(id) = connection_id
-            && let Some(profile) = self.profiles.read(cx).profile(id).cloned()
-            && is_sql_kind(profile.kind)
+        let target_id = connection_id
+            .filter(|id| {
+                self.profiles
+                    .read(cx)
+                    .profile(*id)
+                    .is_some_and(|profile| is_sql_kind(profile.kind))
+            })
+            .or_else(|| {
+                self.consoles
+                    .most_recent_any()
+                    .map(|entry| entry.connection_id)
+            });
+        if let Some(id) = target_id
+            && let Some(panel) = self.open_new_console(id, None, window, cx)
         {
-            self.open_connection(id, window, cx);
+            // Insert SQL for review only; never execute automatically (especially on Prod).
+            panel.update(cx, |panel, cx| {
+                panel.insert_text(&sql, window, cx);
+            });
+            return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(sql));
-        self.new_query_console(window, cx);
+        self.profiles.update(cx, |model, cx| {
+            model.set_status(
+                StatusMessage::success(
+                    "Copied SQL to clipboard — open a SQL connection to insert it.",
+                ),
+                cx,
+            );
+        });
+        cx.notify();
     }
 
     fn open_service_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -8353,6 +8672,7 @@ mod tests {
             version: SESSION_VERSION,
             tabs: vec![
                 SavedTab::Sql {
+                    tab_id: Some(Uuid::new_v4()),
                     connection_id: postgres.id,
                     ordinal: 2,
                     database: Some("analytics".to_string()),
@@ -8360,6 +8680,7 @@ mod tests {
                     table_source: None,
                 },
                 SavedTab::Sql {
+                    tab_id: Some(Uuid::new_v4()),
                     connection_id: postgres.id,
                     ordinal: 3,
                     database: Some("warehouse".to_string()),
@@ -8372,6 +8693,7 @@ mod tests {
                     prefix: "2024/".to_string(),
                 },
                 SavedTab::Sql {
+                    tab_id: Some(Uuid::new_v4()),
                     connection_id: postgres.id,
                     ordinal: 1,
                     database: Some("postgres".to_string()),
@@ -8387,6 +8709,7 @@ mod tests {
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
             window: None,
+            sql_draft_notice_shown: true,
         };
         let seed_store = SessionStore::new(path.clone());
         seed_store.save(1, &session).expect("seed session");
@@ -8483,6 +8806,7 @@ mod tests {
             version: SESSION_VERSION,
             tabs: vec![
                 SavedTab::Sql {
+                    tab_id: None,
                     connection_id: id,
                     ordinal: 1,
                     database: Some("postgres".to_string()),
@@ -8490,6 +8814,7 @@ mod tests {
                     table_source: None,
                 },
                 SavedTab::Sql {
+                    tab_id: None,
                     connection_id: id,
                     ordinal: 2,
                     database: Some("analytics".to_string()),
@@ -8502,6 +8827,7 @@ mod tests {
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
             window: None,
+            sql_draft_notice_shown: false,
         };
         SessionStore::new(path.clone())
             .save(1, &session)
@@ -8608,6 +8934,7 @@ mod tests {
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
             window: None,
+            sql_draft_notice_shown: false,
         };
         let bytes = serde_json::to_vec_pretty(&existing).expect("encode session");
         fs::write(&path, &bytes).expect("seed session");
@@ -8717,20 +9044,96 @@ mod tests {
         drop(workspace);
         vcx.cx.update(|_| {});
 
+        let panel_tab_id = panel.read_with(vcx, |panel, _| panel.tab_id());
         let saved = fs::read_to_string(&path).expect("closing the window flushes the session");
         let session: WorkspaceSession = serde_json::from_str(&saved).expect("valid session json");
         assert_eq!(
             session.tabs,
             vec![SavedTab::Sql {
+                tab_id: Some(panel_tab_id),
                 connection_id: id,
                 ordinal: 1,
                 database: Some("postgres".to_string()),
                 text: "SELECT 42".to_string(),
                 table_source: None,
             }],
-            "the typed SQL is flushed before the debounce expires"
+            "the typed SQL and stable tab_id are flushed before the debounce expires"
         );
         assert_eq!(session.active_tab, Some(0));
+    }
+
+    #[gpui_kit::test]
+    fn sql_draft_notice_shows_once_and_does_not_repeat_after_restore(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workspace_state.json");
+        let profile = test_profile("local");
+        let id = profile.id;
+        let stable_tab_id = Uuid::new_v4();
+        let seed = WorkspaceSession {
+            tabs: vec![SavedTab::Sql {
+                tab_id: Some(stable_tab_id),
+                connection_id: id,
+                ordinal: 1,
+                database: Some("postgres".to_string()),
+                text: "SELECT 'keep-me'".to_string(),
+                table_source: None,
+            }],
+            active_tab: Some(0),
+            sql_draft_notice_shown: false,
+            ..WorkspaceSession::default()
+        };
+        SessionStore::new(path.clone())
+            .save(1, &seed)
+            .expect("seed session");
+
+        let (workspace, vcx) = build_workspace_with(
+            cx,
+            vec![profile],
+            Some(Arc::new(SessionStore::new(path))),
+            Arc::new(SqlCounters::default()),
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.session_phase == SessionPhase::Active)
+        });
+        assert!(
+            workspace.read_with(vcx, |this, _| this.sql_draft_notice_shown),
+            "notice flag flips true once a non-empty SQL draft is restored"
+        );
+        let status = workspace.read_with(vcx, |this, cx| {
+            this.profiles
+                .read(cx)
+                .last_status
+                .as_ref()
+                .map(|s| s.text.clone())
+        });
+        assert!(
+            status.as_deref().is_some_and(|text| {
+                text.contains("Unsaved SQL drafts")
+                    && text.contains("128 KiB/tab")
+                    && text.contains("On Unix")
+                    && text.contains("owner-only permissions")
+                    && text.contains("never stored here")
+                    && !text.contains("0600")
+            }),
+            "unexpected status: {status:?}"
+        );
+        let persisted = workspace.read_with(vcx, |this, cx| this.snapshot_session(cx));
+        assert!(persisted.sql_draft_notice_shown);
+        assert!(matches!(
+            &persisted.tabs[0],
+            SavedTab::Sql {
+                tab_id: Some(tid),
+                text,
+                ..
+            } if *tid == stable_tab_id && text == "SELECT 'keep-me'"
+        ));
+        // Calling maybe_show_sql_draft_notice again must be a no-op.
+        let repeated = vcx.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.maybe_show_sql_draft_notice(&persisted, cx)
+            })
+        });
+        assert!(!repeated);
     }
 
     #[gpui_kit::test]
@@ -10741,5 +11144,181 @@ mod tests {
             ),
             other => panic!("expected loaded session, got {other:?}"),
         }
+    }
+
+    #[gpui_kit::test]
+    fn command_palette_indexes_saved_queries_and_executes_safe_actions(cx: &mut TestAppContext) {
+        let mut prod_profile = test_profile("billing-prod");
+        prod_profile.environment = Environment::Prod;
+        prod_profile.read_only = true;
+        let prod_id = prod_profile.id;
+        let counters = Arc::new(SqlCounters::default());
+        let (workspace, vcx) = build_workspace_with(cx, vec![prod_profile], None, counters.clone());
+
+        let saved = prism_core::SavedQuery {
+            id: Uuid::new_v4(),
+            name: "Open Invoices".to_string(),
+            sql: "SELECT id, total FROM invoices WHERE status = 'open'".to_string(),
+            service_kind: ServiceKind::Postgres,
+            connection_id: Some(prod_id),
+            folder: Some("Finance".to_string()),
+            tags: vec!["billing".to_string(), "monthly".to_string()],
+            updated_at_epoch_ms: 1,
+        };
+        let items = workspace.read_with(vcx, |this, cx| {
+            this.build_command_palette_items(std::slice::from_ref(&saved), &[], cx)
+        });
+        for action in [
+            "import_uri",
+            "csv_import_preview",
+            "export_diagram_mermaid",
+            "copy_mcp_config",
+            "switch_ai_provider",
+            "new_connection",
+            "new_console",
+            "query_history",
+            "import_dbeaver",
+            "import_datagrip",
+            "toggle_sidebar",
+            "toggle_copilot",
+            "toggle_theme",
+        ] {
+            assert!(
+                items
+                    .iter()
+                    .any(|item| { item.payload == crate::dialogs::PalettePayload::Action(action) }),
+                "missing palette action `{action}`"
+            );
+        }
+        let saved_item = items
+            .iter()
+            .find(|item| item.category == crate::dialogs::PaletteCategory::SavedQuery)
+            .expect("saved query indexed in palette");
+        assert_eq!(saved_item.title, "Open Invoices");
+        assert_eq!(saved_item.environment, Some(Environment::Prod));
+        assert!(saved_item.subtitle.contains("Finance"));
+        assert!(saved_item.subtitle.contains("#billing"));
+
+        // Selecting a saved query inserts SQL for review and never executes it on Prod.
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_command_palette_query(Some(prod_id), saved.sql.clone(), window, cx);
+            });
+        });
+        render_workspace(vcx);
+        let inserted = workspace.read_with(vcx, |this, cx| {
+            this.consoles.most_recent(prod_id).map(|entry| {
+                match entry.value.panel.read(cx).saved_tab(cx) {
+                    SavedTab::Sql { text, .. } => text,
+                    other => panic!("expected SQL tab, got {other:?}"),
+                }
+            })
+        });
+        assert_eq!(inserted.as_deref(), Some(saved.sql.as_str()));
+        assert_eq!(counters.executes(), 0, "palette must never auto-run SQL");
+
+        // Export ER Diagram reports an error notice when no diagram tab is active.
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.execute_command_palette_action("export_diagram_mermaid", window, cx);
+            });
+        });
+        let no_diagram_status = workspace.read_with(vcx, |this, cx| {
+            this.profiles
+                .read(cx)
+                .last_status
+                .as_ref()
+                .map(|s| s.text.clone())
+        });
+        assert!(
+            no_diagram_status
+                .as_deref()
+                .is_some_and(|text| text.contains("ER diagram tab")),
+            "unexpected status: {no_diagram_status:?}"
+        );
+
+        // Copy MCP Config honors the active Prod tab without secrets or `${VAR}` placeholders.
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.execute_command_palette_action("copy_mcp_config", window, cx);
+            });
+        });
+        let mcp_clip = vcx.update(|_, cx| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default()
+        });
+        assert!(mcp_clip.contains("\"prism-prod\""), "{mcp_clip}");
+        assert!(!mcp_clip.contains("${"));
+        let mcp_status = workspace.read_with(vcx, |this, cx| {
+            this.profiles
+                .read(cx)
+                .last_status
+                .as_ref()
+                .map(|s| s.text.clone())
+        });
+        assert!(
+            mcp_status
+                .as_deref()
+                .is_some_and(|text| text.contains("metadata-only")),
+            "unexpected MCP status: {mcp_status:?}"
+        );
+
+        // Opening an ER diagram lets the palette action copy valid Mermaid.
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_diagram(
+                    prod_id,
+                    Some("app".to_string()),
+                    DiagramScope::Database,
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(vcx, |_| counters.diagram_loads() >= 1);
+        vcx.run_until_parked();
+        render_workspace(vcx);
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.execute_command_palette_action("export_diagram_mermaid", window, cx);
+            });
+        });
+        let mermaid_clip = vcx.update(|_, cx| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default()
+        });
+        assert!(mermaid_clip.starts_with("erDiagram"), "{mermaid_clip}");
+
+        // Dialog-launching actions open their dialogs without persisting profiles or running SQL.
+        let initial_profiles =
+            workspace.read_with(vcx, |this, cx| this.profiles.read(cx).profiles.len());
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.execute_command_palette_action("import_uri", window, cx);
+            });
+        });
+        render_workspace(vcx);
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| this.profiles.read(cx).profiles.len()),
+            initial_profiles
+        );
+
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.execute_command_palette_action("csv_import_preview", window, cx);
+            });
+        });
+        render_workspace(vcx);
+        assert!(vcx.debug_bounds("csv-import-dialog").is_some());
+
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.execute_command_palette_action("switch_ai_provider", window, cx);
+            });
+        });
+        render_workspace(vcx);
+        assert_eq!(counters.executes(), 0);
     }
 }
