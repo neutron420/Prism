@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -33,7 +33,6 @@ use prism_core::{
 use uuid::Uuid;
 
 use crate::connections::{ConnectionEvent, ConnectionManager};
-use crate::icons::Lucide;
 use crate::runtime;
 use crate::state::{AppServices, ProfilesEvent, ProfilesModel, StatusMessage};
 
@@ -618,7 +617,10 @@ impl CopilotPanel {
         let Some(step) = tool_steps.get_mut(step_ix) else {
             return;
         };
-        if matches!(step.state, ToolStepState::Finished { .. }) {
+        if matches!(
+            step.state,
+            ToolStepState::Finished { .. } | ToolStepState::Failed(_)
+        ) {
             step.expanded = !step.expanded;
             cx.notify();
         }
@@ -1131,9 +1133,9 @@ impl CopilotPanel {
             .items_center()
             .pt_6()
             .child(
-                Icon::from(Lucide::Sparkles)
-                    .size(px(22.))
-                    .text_color(theme.primary),
+                img(crate::icons::brand::LOGO_PATH)
+                    .size(px(32.))
+                    .flex_shrink_0(),
             )
             .child(
                 div()

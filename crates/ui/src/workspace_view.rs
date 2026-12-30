@@ -5398,12 +5398,12 @@ impl WorkspaceView {
                         Button::new("titlebar-copilot-toggle")
                             .small()
                             .ghost()
-                            .icon(Icon::from(Lucide::Sparkles))
                             .selected(self.copilot_open)
                             .accessibility_label("Toggle AI Copilot")
                             .tooltip("Toggle AI Copilot (Ctrl+Shift+I)")
                             .debug_selector(|| "titlebar-copilot-toggle".to_string())
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_copilot(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_copilot(cx)))
+                            .child(img(brand::LOGO_PATH).size(px(16.)).flex_shrink_0()),
                     )
                     .child(
                         Button::new("titlebar-toggle-theme")

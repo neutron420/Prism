@@ -287,12 +287,12 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "prism_describe_table",
-            "description": "Describe columns, types, PK/FK, indexes, and triggers for up to 5 tables (zero row data).",
+            "description": "Describe columns, types, PK/FK, indexes, and triggers for up to 20 tables (zero row data).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "connection": { "type": "string" },
-                    "objects": { "type": "array", "items": { "type": "string" }, "maxItems": 5 },
+                    "objects": { "type": "array", "items": { "type": "string" }, "maxItems": 20 },
                     "database": { "type": "string" }
                 },
                 "required": ["connection", "objects"]

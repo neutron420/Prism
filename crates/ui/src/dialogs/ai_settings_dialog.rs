@@ -54,7 +54,7 @@ const PROVIDER_PRESETS: [ProviderPreset; 7] = [
         label: "Gemini",
         provider: AiProviderKind::Gemini,
         endpoint_url: "https://generativelanguage.googleapis.com/v1beta/openai",
-        model: "gemini-2.5-flash",
+        model: "gemini-3.5-flash-lite",
     },
     ProviderPreset {
         id: "preset-ollama",
@@ -351,6 +351,28 @@ impl AiSettingsDialogView {
     /// Probes the configured endpoint for tool-calling support.
     pub fn test_tool_calling(&mut self, cx: &mut Context<Self>) {
         if self.testing_tool_calling {
+            return;
+        }
+        self.sync_form(cx);
+        let saved = self.ai.config();
+        let endpoint = self.form.endpoint_url.trim().trim_end_matches('/');
+        let saved_endpoint = saved.endpoint_url.trim().trim_end_matches('/');
+        let model = self.form.model.trim();
+        let cli_override = self.form.cli_path.trim();
+        let saved_cli = saved.cli_path.as_deref().unwrap_or("").trim();
+        let dirty = self.form.provider != saved.provider
+            || (!self.form.provider.is_cli()
+                && (endpoint != saved_endpoint || model != saved.model.trim()))
+            || (self.form.provider.is_cli() && cli_override != saved_cli)
+            || !self.form.api_key.trim().is_empty()
+            || self.form.enabled != saved.enabled;
+        if dirty {
+            self.tool_calling_error = Some(
+                "Unsaved changes — click Save first, then reopen AI Settings and click Test tool \
+                 calling."
+                    .to_string(),
+            );
+            cx.notify();
             return;
         }
         self.testing_tool_calling = true;

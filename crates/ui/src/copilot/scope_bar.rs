@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::CopilotPanel;
 use crate::env_style;
-use crate::icons::{Lucide, service_brand_icon};
+use crate::icons::{Lucide, brand, service_brand_icon};
 
 /// Extracts the host (including an optional port) from an endpoint URL for display.
 ///
@@ -478,21 +478,7 @@ pub(super) fn render(panel: &CopilotPanel, cx: &mut Context<CopilotPanel>) -> An
                         .min_w_0()
                         .items_center()
                         .gap_1p5()
-                        .child(
-                            div()
-                                .size(px(20.))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(theme.info.opacity(0.25))
-                                .bg(theme.info.opacity(0.12))
-                                .child(
-                                    Icon::from(Lucide::Sparkles).xsmall().text_color(theme.info),
-                                ),
-                        )
+                        .child(img(brand::LOGO_PATH).size(px(18.)).flex_shrink_0())
                         .child(
                             div()
                                 .min_w_0()
@@ -577,11 +563,7 @@ pub(super) fn render(panel: &CopilotPanel, cx: &mut Context<CopilotPanel>) -> An
                 .min_w_0()
                 .gap_1p5()
                 .items_center()
-                .child(
-                    Icon::from(Lucide::Sparkles)
-                        .xsmall()
-                        .text_color(theme.muted_foreground),
-                )
+                .child(img(brand::LOGO_PATH).size(px(13.)).flex_shrink_0())
                 .child(
                     div()
                         .text_xs()

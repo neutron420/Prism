@@ -93,7 +93,7 @@ impl AiProviderKind {
         match self {
             Self::OpenAiCompatible => "gpt-4o-mini",
             Self::Anthropic => "claude-sonnet-4-5",
-            Self::Gemini => "gemini-2.5-flash",
+            Self::Gemini => "gemini-3.5-flash-lite",
             Self::ClaudeCli => "default",
             Self::CodexCli => "default",
         }

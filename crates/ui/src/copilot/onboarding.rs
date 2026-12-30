@@ -7,7 +7,7 @@ use gpui_kit::*;
 use prism_core::{AiConfig, AiProviderKind};
 
 use super::{CopilotEvent, CopilotPanel};
-use crate::icons::Lucide;
+use crate::icons::{Lucide, brand};
 use crate::runtime;
 
 fn quick_connect(
@@ -128,23 +128,7 @@ pub(super) fn render_unconfigured(cx: &mut Context<CopilotPanel>) -> AnyElement 
             v_flex()
                 .items_center()
                 .gap_1p5()
-                .child(
-                    div()
-                        .w(px(36.))
-                        .h(px(36.))
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.secondary)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::from(Lucide::Sparkles)
-                                .size(px(18.))
-                                .text_color(theme.foreground),
-                        ),
-                )
+                .child(img(brand::LOGO_PATH).size(px(36.)).flex_shrink_0())
                 .child(
                     div()
                         .text_sm()
