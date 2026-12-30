@@ -455,8 +455,37 @@ async fn execute_mcp_tool(
         });
     };
 
+    if matches!(mcp_name, "prism_query_readonly" | "prism_k8s_logs_tail")
+        && let Err(msg) = crate::policy::ensure_row_values_allowed(&state.policy, mcp_name)
+    {
+        return json!({
+            "isError": true,
+            "content": [{ "type": "text", "text": redact::redact_secrets(&msg) }]
+        });
+    }
+
+    let translated_args = if mcp_name == "prism_k8s_logs_tail" {
+        let mut map = args.as_object().cloned().unwrap_or_default();
+        if let Some(pod) = map.remove("pod") {
+            map.entry("kind".to_string())
+                .or_insert_with(|| Value::String("Pod".to_string()));
+            map.entry("name".to_string()).or_insert(pod);
+        }
+        Value::Object(map)
+    } else {
+        args.clone()
+    };
+
     let call_id = format!("mcp-{}", Uuid::new_v4().simple());
-    match tools::execute(internal_name, args, &call_id, state, cancel.clone()).await {
+    match tools::execute(
+        internal_name,
+        &translated_args,
+        &call_id,
+        state,
+        cancel.clone(),
+    )
+    .await
+    {
         Ok(output) => {
             let redacted = redact::redact_secrets(&output.body);
             let title = redact::redact_secrets(&output.title);
@@ -679,5 +708,178 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(unknown_res["result"]["isError"], true);
+
+        // describe tool advertises maxItems: 20.
+        let describe = tools
+            .iter()
+            .find(|t| t["name"] == "prism_describe_table")
+            .unwrap();
+        assert_eq!(
+            describe["inputSchema"]["properties"]["objects"]["maxItems"],
+            20
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_protocol_handles_init_ping_notifications_and_errors() {
+        let state = test_state(Environment::Dev, true);
+        let cancel = CancellationToken::new();
+
+        let init = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+            &state,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "prism-mcp");
+
+        let ping = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+            &state,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert!(ping["result"].is_object());
+
+        assert!(
+            handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                &state,
+                &cancel
+            )
+            .await
+            .is_none(),
+            "notifications carry no id and must emit no response"
+        );
+
+        let parse_err = handle_jsonrpc_line("{bad json", &state, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(parse_err["error"]["code"], -32700);
+
+        let unknown_method = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"resources/delete"}"#,
+            &state,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unknown_method["error"]["code"], -32601);
+    }
+
+    #[tokio::test]
+    async fn standalone_context_isolates_environment_and_prod_fails_closed() {
+        let store = InMemoryProfileStore::new();
+        let mut dev = ConnectionProfile::new(
+            "dev-pg",
+            ServiceKind::Postgres,
+            Environment::Dev,
+            "dev.internal",
+            AuthMethod::Credentials {
+                username: "app".to_string(),
+                secret_key: SecretKey::for_profile(Uuid::new_v4()),
+            },
+        );
+        dev.read_only = false;
+        let mut prod = ConnectionProfile::new(
+            "prod-pg",
+            ServiceKind::Postgres,
+            Environment::Prod,
+            "prod.internal",
+            AuthMethod::Credentials {
+                username: "app".to_string(),
+                secret_key: SecretKey::for_profile(Uuid::new_v4()),
+            },
+        );
+        prod.read_only = false;
+        store.upsert(dev).unwrap();
+        store.upsert(prod).unwrap();
+
+        let dev_ctx = build_standalone_context(
+            Environment::Dev,
+            &store,
+            Arc::new(ProviderRegistry::new()),
+            Arc::new(InMemorySecretStore::new()),
+        )
+        .unwrap();
+        assert_eq!(dev_ctx.scope.connections.len(), 1);
+        assert_eq!(
+            dev_ctx.scope.connections[0].profile.environment,
+            Environment::Dev
+        );
+        assert!(dev_ctx.scope.connections[0].profile.read_only);
+        assert!(dev_ctx.policy.never_send_row_values);
+
+        // Even with never_send_row_values=false, headless MCP has no approval channel on Prod.
+        let prod_state = test_state(Environment::Prod, false);
+        let cancel = CancellationToken::new();
+        let res = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"prism_query_readonly","arguments":{"connection":"c1","sql":"SELECT 1","purpose":"probe"}}}"#,
+            &prod_state,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["result"]["isError"], true);
+        let text = res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("approval") || text.contains("no UI listener"),
+            "Prod probe must fail closed without UI approval: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn k8s_logs_tail_blocked_in_metadata_only_mode() {
+        let mut k8s = ConnectionProfile::new(
+            "dev-k8s",
+            ServiceKind::Kubernetes,
+            Environment::Dev,
+            "k8s.internal",
+            AuthMethod::ApiToken {
+                username: None,
+                secret_key: SecretKey::for_profile(Uuid::new_v4()),
+            },
+        );
+        k8s.read_only = true;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let state = Arc::new(ToolRunState {
+            scope: AgentScope {
+                environment: Environment::Dev,
+                active: Some(k8s.id),
+                connections: vec![ScopedConnection {
+                    alias: "k1".to_string(),
+                    profile: k8s,
+                    database: None,
+                }],
+            },
+            policy: AgentPolicy::default(),
+            limits: AgentLimits::default(),
+            sessions: Arc::new(SessionCache::new(
+                Arc::new(ProviderRegistry::new()),
+                Arc::new(InMemorySecretStore::new()),
+            )),
+            events: tx,
+            conversation_approvals: Mutex::new(HashSet::new()),
+            conversation_prod_logs: AtomicBool::new(false),
+            conversation_prod_data: AtomicBool::new(false),
+            approval_serial: tokio::sync::Mutex::new(()),
+            approval_wait: ApprovalWaitTracker::new(),
+        });
+        let res = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"prism_k8s_logs_tail","arguments":{"connection":"k1","namespace":"default","pod":"api-1"}}}"#,
+            &state,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["result"]["isError"], true);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("never send row values")
+        );
     }
 }

@@ -139,4 +139,53 @@ mod tests {
         assert!(parse_ollama_tags("not-json").is_empty());
         assert!(parse_openai_models("{}").is_empty());
     }
+
+    fn spawn_single_response(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn probe_ollama_and_lm_studio_handle_ok_and_error_responses() {
+        let client = reqwest::Client::builder()
+            .connect_timeout(PROBE_TIMEOUT)
+            .timeout(PROBE_TIMEOUT)
+            .build()
+            .unwrap();
+
+        let (base, server) = spawn_single_response("200 OK", r#"{"models":[{"name":"llama3.2"}]}"#);
+        let status = probe_ollama(&client, &base).await.expect("ollama detected");
+        assert_eq!(status.kind, "Ollama");
+        assert_eq!(status.endpoint_url, format!("{base}/v1"));
+        assert_eq!(status.models, vec!["llama3.2"]);
+        server.join().unwrap();
+
+        let (base, server) = spawn_single_response("200 OK", r#"{"data":[{"id":"qwen2.5"}]}"#);
+        let status = probe_lm_studio(&client, &base)
+            .await
+            .expect("lm studio detected");
+        assert_eq!(status.kind, "LM Studio");
+        assert_eq!(status.endpoint_url, format!("{base}/v1"));
+        assert_eq!(status.models, vec!["qwen2.5"]);
+        server.join().unwrap();
+
+        let (base, server) = spawn_single_response("500 Internal Server Error", "boom");
+        assert!(probe_ollama(&client, &base).await.is_none());
+        server.join().unwrap();
+    }
 }
