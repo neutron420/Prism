@@ -600,6 +600,8 @@ pub struct WorkspaceView {
     copilot_animating: Option<CopilotAnim>,
     /// Where the SQL console result pane is docked relative to the editor.
     sql_result_orientation: ResultSplitOrientation,
+    /// Whether the one-time notice about locally stored SQL drafts has been shown.
+    sql_draft_notice_shown: bool,
     session_store: Option<Arc<SessionStore>>,
     session_phase: SessionPhase,
     loaded_session: Option<LoadOutcome>,
@@ -862,6 +864,7 @@ impl WorkspaceView {
             copilot_anim_seq: 0,
             copilot_animating: None,
             sql_result_orientation: ResultSplitOrientation::default(),
+            sql_draft_notice_shown: false,
             session_store,
             session_phase,
             loaded_session: None,
@@ -998,6 +1001,7 @@ impl WorkspaceView {
             },
             sql_result_orientation: self.sql_result_orientation,
             window: self.window_bounds,
+            sql_draft_notice_shown: self.sql_draft_notice_shown,
         }
     }
 
@@ -1062,12 +1066,24 @@ impl WorkspaceView {
                 self.session_phase = SessionPhase::Disabled;
                 return;
             }
+            LoadOutcome::Oversized => {
+                self.session_phase = SessionPhase::Disabled;
+                let message = StatusMessage::error(format!(
+                    "Workspace session exceeded {} MiB and was not loaded.",
+                    crate::session::MAX_SESSION_FILE_BYTES / (1024 * 1024)
+                ));
+                self.profiles
+                    .update(cx, |model, cx| model.set_status(message, cx));
+                return;
+            }
             LoadOutcome::Missing | LoadOutcome::Corrupt => {
                 self.session_phase = SessionPhase::Active;
                 return;
             }
             LoadOutcome::Loaded(session) => session,
         };
+
+        self.sql_draft_notice_shown = session.sql_draft_notice_shown;
 
         self.sidebar_collapsed = session.sidebar.collapsed;
         if let Some(width) = session.sidebar.width {
@@ -1144,6 +1160,7 @@ impl WorkspaceView {
             let window = &mut *window;
             match tab {
                 SavedTab::Sql {
+                    tab_id,
                     ordinal,
                     database,
                     text,
@@ -1164,6 +1181,7 @@ impl WorkspaceView {
                     let panel_connections = self.connections.clone();
                     let panel = cx.new(|cx| {
                         SqlPanel::restored(
+                            tab_id,
                             panel_profile,
                             panel_profiles,
                             panel_connections,
@@ -1366,9 +1384,42 @@ impl WorkspaceView {
         *self
             .last_saved_session
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((0, snapshot));
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((0, snapshot.clone()));
         self.session_phase = SessionPhase::Active;
+        if self.maybe_show_sql_draft_notice(&snapshot, cx) {
+            self.mark_session_dirty(cx);
+        }
         cx.notify();
+    }
+
+    /// Shows a one-time status notice when unsaved SQL drafts are persisted locally.
+    fn maybe_show_sql_draft_notice(
+        &mut self,
+        snapshot: &WorkspaceSession,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.session_store.is_none() || self.sql_draft_notice_shown {
+            return false;
+        }
+        let has_sql_draft = snapshot
+            .tabs
+            .iter()
+            .any(|tab| matches!(tab, SavedTab::Sql { text, .. } if !text.trim().is_empty()));
+        if !has_sql_draft {
+            return false;
+        }
+        self.sql_draft_notice_shown = true;
+        self.profiles.update(cx, |model, cx| {
+            model.set_status(
+                StatusMessage::success(
+                    "Unsaved SQL drafts are stored in the local workspace session file (max 128 \
+                     KiB/tab). On Unix, the file is restricted to owner-only permissions. Drafts \
+                     may contain sensitive text; connection credentials are never stored here.",
+                ),
+                cx,
+            );
+        });
+        true
     }
 
     /// Schedules a debounced background save of the workspace session.
@@ -1394,7 +1445,10 @@ impl WorkspaceView {
                 let Some(store) = this.session_store.clone() else {
                     return;
                 };
-                let snapshot = this.snapshot_session(cx);
+                let mut snapshot = this.snapshot_session(cx);
+                if this.maybe_show_sql_draft_notice(&snapshot, cx) {
+                    snapshot.sql_draft_notice_shown = true;
+                }
                 if this.last_saved_is(&snapshot) {
                     return;
                 }
@@ -8353,6 +8407,7 @@ mod tests {
             version: SESSION_VERSION,
             tabs: vec![
                 SavedTab::Sql {
+                    tab_id: Some(Uuid::new_v4()),
                     connection_id: postgres.id,
                     ordinal: 2,
                     database: Some("analytics".to_string()),
@@ -8360,6 +8415,7 @@ mod tests {
                     table_source: None,
                 },
                 SavedTab::Sql {
+                    tab_id: Some(Uuid::new_v4()),
                     connection_id: postgres.id,
                     ordinal: 3,
                     database: Some("warehouse".to_string()),
@@ -8372,6 +8428,7 @@ mod tests {
                     prefix: "2024/".to_string(),
                 },
                 SavedTab::Sql {
+                    tab_id: Some(Uuid::new_v4()),
                     connection_id: postgres.id,
                     ordinal: 1,
                     database: Some("postgres".to_string()),
@@ -8387,6 +8444,7 @@ mod tests {
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
             window: None,
+            sql_draft_notice_shown: true,
         };
         let seed_store = SessionStore::new(path.clone());
         seed_store.save(1, &session).expect("seed session");
@@ -8483,6 +8541,7 @@ mod tests {
             version: SESSION_VERSION,
             tabs: vec![
                 SavedTab::Sql {
+                    tab_id: None,
                     connection_id: id,
                     ordinal: 1,
                     database: Some("postgres".to_string()),
@@ -8490,6 +8549,7 @@ mod tests {
                     table_source: None,
                 },
                 SavedTab::Sql {
+                    tab_id: None,
                     connection_id: id,
                     ordinal: 2,
                     database: Some("analytics".to_string()),
@@ -8502,6 +8562,7 @@ mod tests {
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
             window: None,
+            sql_draft_notice_shown: false,
         };
         SessionStore::new(path.clone())
             .save(1, &session)
@@ -8608,6 +8669,7 @@ mod tests {
             copilot: SavedCopilot::default(),
             sql_result_orientation: ResultSplitOrientation::Bottom,
             window: None,
+            sql_draft_notice_shown: false,
         };
         let bytes = serde_json::to_vec_pretty(&existing).expect("encode session");
         fs::write(&path, &bytes).expect("seed session");
@@ -8717,20 +8779,96 @@ mod tests {
         drop(workspace);
         vcx.cx.update(|_| {});
 
+        let panel_tab_id = panel.read_with(vcx, |panel, _| panel.tab_id());
         let saved = fs::read_to_string(&path).expect("closing the window flushes the session");
         let session: WorkspaceSession = serde_json::from_str(&saved).expect("valid session json");
         assert_eq!(
             session.tabs,
             vec![SavedTab::Sql {
+                tab_id: Some(panel_tab_id),
                 connection_id: id,
                 ordinal: 1,
                 database: Some("postgres".to_string()),
                 text: "SELECT 42".to_string(),
                 table_source: None,
             }],
-            "the typed SQL is flushed before the debounce expires"
+            "the typed SQL and stable tab_id are flushed before the debounce expires"
         );
         assert_eq!(session.active_tab, Some(0));
+    }
+
+    #[gpui_kit::test]
+    fn sql_draft_notice_shows_once_and_does_not_repeat_after_restore(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workspace_state.json");
+        let profile = test_profile("local");
+        let id = profile.id;
+        let stable_tab_id = Uuid::new_v4();
+        let seed = WorkspaceSession {
+            tabs: vec![SavedTab::Sql {
+                tab_id: Some(stable_tab_id),
+                connection_id: id,
+                ordinal: 1,
+                database: Some("postgres".to_string()),
+                text: "SELECT 'keep-me'".to_string(),
+                table_source: None,
+            }],
+            active_tab: Some(0),
+            sql_draft_notice_shown: false,
+            ..WorkspaceSession::default()
+        };
+        SessionStore::new(path.clone())
+            .save(1, &seed)
+            .expect("seed session");
+
+        let (workspace, vcx) = build_workspace_with(
+            cx,
+            vec![profile],
+            Some(Arc::new(SessionStore::new(path))),
+            Arc::new(SqlCounters::default()),
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.session_phase == SessionPhase::Active)
+        });
+        assert!(
+            workspace.read_with(vcx, |this, _| this.sql_draft_notice_shown),
+            "notice flag flips true once a non-empty SQL draft is restored"
+        );
+        let status = workspace.read_with(vcx, |this, cx| {
+            this.profiles
+                .read(cx)
+                .last_status
+                .as_ref()
+                .map(|s| s.text.clone())
+        });
+        assert!(
+            status.as_deref().is_some_and(|text| {
+                text.contains("Unsaved SQL drafts")
+                    && text.contains("128 KiB/tab")
+                    && text.contains("On Unix")
+                    && text.contains("owner-only permissions")
+                    && text.contains("never stored here")
+                    && !text.contains("0600")
+            }),
+            "unexpected status: {status:?}"
+        );
+        let persisted = workspace.read_with(vcx, |this, cx| this.snapshot_session(cx));
+        assert!(persisted.sql_draft_notice_shown);
+        assert!(matches!(
+            &persisted.tabs[0],
+            SavedTab::Sql {
+                tab_id: Some(tid),
+                text,
+                ..
+            } if *tid == stable_tab_id && text == "SELECT 'keep-me'"
+        ));
+        // Calling maybe_show_sql_draft_notice again must be a no-op.
+        let repeated = vcx.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.maybe_show_sql_draft_notice(&persisted, cx)
+            })
+        });
+        assert!(!repeated);
     }
 
     #[gpui_kit::test]

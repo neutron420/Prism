@@ -664,6 +664,7 @@ struct ConsoleSession {
 
 /// A dockable SQL console bound to one connection profile.
 pub struct SqlPanel {
+    tab_id: Uuid,
     profile: ConnectionProfile,
     /// Database the console runs on; `None` uses the profile's default.
     active_database: Option<String>,
@@ -824,6 +825,7 @@ impl SqlPanel {
         let horizontal_split_state = cx.new(|_| ResizableState::default());
 
         let mut this = Self {
+            tab_id: Uuid::new_v4(),
             active_database,
             active_db_cell,
             console_ordinal: 1,
@@ -925,6 +927,7 @@ impl SqlPanel {
     /// can never execute SQL on its own.
     #[allow(clippy::too_many_arguments)]
     pub fn restored(
+        tab_id: Option<Uuid>,
         profile: ConnectionProfile,
         profiles: Entity<ProfilesModel>,
         connections: Entity<ConnectionManager>,
@@ -936,6 +939,9 @@ impl SqlPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = Self::build(profile, profiles, connections, window, cx);
+        if let Some(tab_id) = tab_id {
+            this.tab_id = tab_id;
+        }
         this.console_ordinal = ordinal;
         this.table_source = table_source;
         this.assign_active_database(database);
@@ -948,13 +954,19 @@ impl SqlPanel {
         this
     }
 
+    /// Stable identifier of this console tab across restarts.
+    pub fn tab_id(&self) -> Uuid {
+        self.tab_id
+    }
+
     /// Persisted session description of this console.
     pub fn saved_tab(&self, cx: &App) -> SavedTab {
         SavedTab::Sql {
+            tab_id: Some(self.tab_id),
             connection_id: self.profile.id,
             ordinal: self.console_ordinal,
             database: self.active_database.clone(),
-            text: self.editor.read(cx).value().to_string(),
+            text: crate::session::cap_sql_draft(&self.editor.read(cx).value()),
             table_source: self.table_source.clone(),
         }
     }
@@ -9105,6 +9117,7 @@ mod tests {
         assert_eq!(
             panel.read_with(vcx, |panel, cx| panel.saved_tab(cx)),
             SavedTab::Sql {
+                tab_id: Some(panel.read_with(vcx, |panel, _| panel.tab_id())),
                 connection_id: source.connection_id,
                 ordinal: 2,
                 database: Some("analytics".to_string()),
@@ -9366,6 +9379,7 @@ mod tests {
             let connections = cx.new(|_| ConnectionManager::new(profiles.clone()));
             let panel = cx.new(|cx| {
                 SqlPanel::restored(
+                    None,
                     profile,
                     profiles,
                     connections,
@@ -9419,6 +9433,7 @@ mod tests {
         assert_eq!(
             panel.read_with(vcx, |panel, cx| panel.saved_tab(cx)),
             SavedTab::Sql {
+                tab_id: Some(panel.read_with(vcx, |panel, _| panel.tab_id())),
                 connection_id: id,
                 ordinal: 2,
                 database: Some("score_rp".to_string()),
@@ -9471,6 +9486,7 @@ mod tests {
             let connections = cx.new(|_| ConnectionManager::new(profiles.clone()));
             let panel = cx.new(|cx| {
                 SqlPanel::restored(
+                    None,
                     profile,
                     profiles,
                     connections,
