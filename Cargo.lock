@@ -7977,13 +7977,16 @@ dependencies = [
  "prism-core",
  "prism-terminal",
  "prism-tunnel",
+ "resvg",
  "serde",
  "serde_json",
  "tempfile",
+ "tiny-skia",
  "tokio",
  "tracing",
  "tree-sitter",
  "tree-sitter-tsql",
+ "usvg",
  "uuid",
 ]
 

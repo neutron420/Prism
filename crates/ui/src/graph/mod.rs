@@ -4,10 +4,12 @@
 //! [`canvas`](gpui_kit::canvas) paint callback and are shared by the execution plan graph and
 //! future diagram views such as the ER diagram.
 
+pub mod er_export;
 pub mod er_layout;
 pub mod paint;
 pub mod viewport;
 
+pub use er_export::{MAX_PNG_EXPORT_DIMENSION, rasterize_svg_to_png, render_er_svg, xml_escape};
 pub use er_layout::{
     ER_CARD_W, ER_COLLAPSED_COLS, ER_HEADER_H, ER_ROW_H, card_height, layout_er_diagram,
 };

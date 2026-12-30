@@ -21,6 +21,9 @@ gpui-component = { workspace = true, features = [
     "tree-sitter-typescript",
 ] }
 hayro.workspace = true
+resvg = "=0.49.0"
+usvg = "=0.49.0"
+tiny-skia = "=0.12.0"
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
 anyhow.workspace = true
 lsp-types.workspace = true

@@ -45,7 +45,7 @@ pub use ai::{
 pub use conn_uri::{ParsedConnectionUri, UriParseError, parse_connection_uri};
 pub use diagram::{
     DiagramColumn, DiagramRelation, DiagramSchema, DiagramScope, DiagramTable, MAX_DIAGRAM_TABLES,
-    TableId,
+    TableId, to_mermaid,
 };
 pub use document::{
     CollectionIndexInfo, CollectionRef, CollectionType, DocumentAggregateRequest,
