@@ -20,7 +20,7 @@ pub use command_palette::{
 };
 pub use connection_dialog::{
     ConnectionDialogView, ConnectionFormData, FieldError, FormField, open_edit_connection_dialog,
-    open_new_connection_dialog,
+    open_new_connection_dialog, open_new_connection_dialog_focus_uri,
 };
 pub use csv_import_dialog::{CsvImportDialogView, open_csv_import_dialog};
 pub use database_picker_dialog::{

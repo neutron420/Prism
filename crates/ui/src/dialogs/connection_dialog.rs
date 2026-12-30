@@ -2220,7 +2220,7 @@ pub fn open_edit_connection_dialog(
     window: &mut Window,
     cx: &mut App,
 ) {
-    open_connection_dialog_inner(Some(profile), None, profiles, window, cx);
+    open_connection_dialog_inner(Some(profile), None, profiles, false, window, cx);
 }
 
 /// Opens a new-connection dialog fixed to `kind`.
@@ -2230,13 +2230,25 @@ pub fn open_new_connection_dialog(
     window: &mut Window,
     cx: &mut App,
 ) {
-    open_connection_dialog_inner(None, Some(kind), profiles, window, cx);
+    open_connection_dialog_inner(None, Some(kind), profiles, false, window, cx);
+}
+
+/// Opens a new-connection dialog fixed to `kind` with focus placed on the Paste Connection URI
+/// input. Never auto-saves or auto-connects.
+pub fn open_new_connection_dialog_focus_uri(
+    kind: ServiceKind,
+    profiles: Entity<ProfilesModel>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open_connection_dialog_inner(None, Some(kind), profiles, true, window, cx);
 }
 
 fn open_connection_dialog_inner(
     profile: Option<ConnectionProfile>,
     initial_kind: Option<ServiceKind>,
     profiles: Entity<ProfilesModel>,
+    focus_uri: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -2361,6 +2373,14 @@ fn open_connection_dialog_inner(
         });
 
     view.update(cx, |this, _| this.dialog_id = Some(dialog_id));
+    if focus_uri {
+        view.read(cx)
+            .inputs
+            .uri_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+    }
 }
 
 #[cfg(test)]

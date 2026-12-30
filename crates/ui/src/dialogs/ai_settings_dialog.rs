@@ -41,7 +41,7 @@ enum ModelFetchState {
     Error(String),
 }
 
-fn default_prism_exe_path() -> String {
+pub(crate) fn default_prism_exe_path() -> String {
     std::env::current_exe()
         .ok()
         .map(|path| path.to_string_lossy().into_owned())

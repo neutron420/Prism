@@ -18,7 +18,9 @@ pub enum PaletteCategory {
     Action,
     /// Saved connection profile.
     Connection,
-    /// Recent or saved SQL query from history.
+    /// Named reusable query saved in the Saved Query Library.
+    SavedQuery,
+    /// Recent SQL query from history.
     Query,
     /// Built-in or user theme.
     Theme,
@@ -30,6 +32,7 @@ impl PaletteCategory {
         match self {
             Self::Action => "Action",
             Self::Connection => "Connection",
+            Self::SavedQuery => "Saved Query",
             Self::Query => "Query",
             Self::Theme => "Theme",
         }
@@ -61,6 +64,8 @@ pub struct PaletteItem {
     pub title: String,
     /// Secondary subtitle (host, SQL preview, shortcut, etc.).
     pub subtitle: String,
+    /// Extra hidden search terms (e.g. full SQL body, folder, tags) not repeated in the title.
+    pub search_keywords: String,
     /// Group badge shown in the row.
     pub category: PaletteCategory,
     /// Optional service icon for connection / query rows.
@@ -138,8 +143,13 @@ impl PaletteMatcher {
             .iter()
             .enumerate()
             .filter_map(|(idx, item)| {
-                let haystack =
-                    format!("{} {} {}", item.title, item.subtitle, item.category.label());
+                let haystack = format!(
+                    "{} {} {} {}",
+                    item.title,
+                    item.subtitle,
+                    item.search_keywords,
+                    item.category.label()
+                );
                 let title_score = score_match(trimmed, &item.title).map(|s| s + 25);
                 let full_score = score_match(trimmed, &haystack);
                 title_score.or(full_score).map(|score| (score, idx))
@@ -298,6 +308,7 @@ impl Render for CommandPaletteView {
                                 None => gpui_kit::component::Icon::new(match item.category {
                                     PaletteCategory::Action => Lucide::Terminal,
                                     PaletteCategory::Connection => Lucide::Database,
+                                    PaletteCategory::SavedQuery => Lucide::FileCode,
                                     PaletteCategory::Query => Lucide::Clock,
                                     PaletteCategory::Theme => Lucide::Contrast,
                                 })
@@ -386,6 +397,7 @@ mod tests {
             PaletteItem {
                 title: "New Connection".to_string(),
                 subtitle: "Ctrl+N".to_string(),
+                search_keywords: String::new(),
                 category: PaletteCategory::Action,
                 service_kind: None,
                 environment: None,
@@ -394,6 +406,7 @@ mod tests {
             PaletteItem {
                 title: "billing-prod".to_string(),
                 subtitle: "PostgreSQL · db.prod.internal".to_string(),
+                search_keywords: String::new(),
                 category: PaletteCategory::Connection,
                 service_kind: Some(ServiceKind::Postgres),
                 environment: Some(Environment::Prod),
@@ -402,10 +415,25 @@ mod tests {
             PaletteItem {
                 title: "Tokyo Night".to_string(),
                 subtitle: "Built-in theme".to_string(),
+                search_keywords: String::new(),
                 category: PaletteCategory::Theme,
                 service_kind: None,
                 environment: None,
                 payload: PalettePayload::Theme("Tokyo Night".to_string()),
+            },
+            PaletteItem {
+                title: "Active Invoices".to_string(),
+                subtitle: "Finance · #billing #monthly · SELECT id FROM invoices".to_string(),
+                search_keywords:
+                    "Finance billing monthly SELECT id FROM invoices WHERE status = 'open'"
+                        .to_string(),
+                category: PaletteCategory::SavedQuery,
+                service_kind: Some(ServiceKind::Postgres),
+                environment: Some(Environment::Prod),
+                payload: PalettePayload::Query {
+                    connection_id: Some(Uuid::nil()),
+                    sql: "SELECT id FROM invoices WHERE status = 'open'".to_string(),
+                },
             },
         ]
     }
@@ -413,7 +441,7 @@ mod tests {
     #[test]
     fn fuzzy_matcher_ranks_prefix_and_word_matches() {
         let matcher = PaletteMatcher::new(sample_items());
-        assert_eq!(matcher.filter("").len(), 3);
+        assert_eq!(matcher.filter("").len(), 4);
 
         let billing = matcher.filter("bprod");
         assert_eq!(billing.first().copied(), Some(1));
@@ -422,5 +450,18 @@ mod tests {
         assert_eq!(theme.first().copied(), Some(2));
 
         assert!(matcher.filter("zzzz-nope").is_empty());
+    }
+
+    #[test]
+    fn fuzzy_matcher_finds_saved_queries_by_name_folder_tag_and_sql() {
+        let matcher = PaletteMatcher::new(sample_items());
+        assert_eq!(matcher.filter("active invoices").first().copied(), Some(3));
+        assert_eq!(matcher.filter("finance").first().copied(), Some(3));
+        assert_eq!(matcher.filter("monthly").first().copied(), Some(3));
+        assert_eq!(matcher.filter("status = 'open'").first().copied(), Some(3));
+        assert_eq!(
+            matcher.get(3).map(|item| item.category.label()),
+            Some("Saved Query")
+        );
     }
 }
