@@ -4,7 +4,8 @@
 > **Status:** Draft Specification (Ready for Review & Phased Execution)  
 > **Repository:** `https://github.com/neutron420/Prism`  
 > **Author / Maintainer:** Ritesh Kumar Singh (`@neutron420`)  
-> **Baseline Commit / Branch:** `test/ai-copilot-coverage` (`f6410f9`) — 1,666 workspace tests passing, 0 failing  
+> **Baseline Commit / Branch:** `test/ai-copilot-coverage` (`f6410f9`) — 1,666 workspace tests passing, 0 failing *(re-verify live on every run)*  
+> **Companion Execution Prompt:** [EXECUTION_MASTER_PROMPT.md](EXECUTION_MASTER_PROMPT.md) *(branch rules, stop conditions, release gates, and PR templates)*  
 > **Compliance:** Strictly adheres to [AGENTS.md](../AGENTS.md), [SECURITY.md](../SECURITY.md), and [CONTRIBUTING.md](../CONTRIBUTING.md)
 
 ---
@@ -46,12 +47,13 @@ This document serves two purposes:
 9. [Comprehensive Testing & Verification Strategy](#9-comprehensive-testing--verification-strategy)
 10. [Phased Execution Roadmap, Branch Plan & Effort Estimates](#10-phased-execution-roadmap-branch-plan--effort-estimates)
 11. [Risk Register, Open Design Decisions & Approval Checklist](#11-risk-register-open-design-decisions--approval-checklist)
+12. [Autonomous Engineering Execution Protocol, Stop Conditions & PR Standard](#12-autonomous-engineering-execution-protocol-stop-conditions--pr-standard)
 
 ---
 
 ## 1. Current Prism Feature Inventory & Architecture Baseline
 
-This inventory reflects the exact state of the repository on branch `test/ai-copilot-coverage` (`f6410f9`).
+This inventory is a **historical reference** recorded on branch `test/ai-copilot-coverage` (`f6410f9`). Always re-verify the live branch, commit hash, and test results during Phase 0A.
 
 ### 1.1 Workspace Crate Matrix (17 Crates)
 
@@ -75,7 +77,7 @@ This inventory reflects the exact state of the repository on branch `test/ai-cop
 | 16 | `prism-provider-kubernetes` | `crates/providers/kubernetes` | Kubernetes / Rancher resources (`kube 5.3.0`), kubeconfig & API token auth, live pod logs, embedded/external terminal with isolated `KUBECONFIG` | 53 unit (1 ignored) |
 | 17 | `prism-provider-jenkins` | `crates/providers/jenkins` | Jenkins folders, jobs, build history, trigger (writable only), live build console logs | 42 unit |
 
-**Workspace Total Today:** `1,666 passed`, `0 failed`, `44 ignored` (live/doc tests).
+**Historical Reference Total (`f6410f9`):** `1,666 passed`, `0 failed`, `44 ignored` (live/doc tests). Re-verify live during Phase 0A.
 
 ### 1.2 Core Capability Traits (`crates/core/src/provider.rs`)
 
@@ -288,7 +290,7 @@ Goal: Add a single, pure, zero-network, secret-safe parser in `crates/core/src/c
 | `rediss://` | `Redis` | `6379` | `VerifyFull` | `insecure=true` / `ssl_cert_reqs=none` → `Require`; path `/<db>` → database index |
 | `mongodb://`, `mongodb+srv://` | `MongoDb` | `27017` (none for SRV) | `VerifyFull` (SRV) / `Prefer` | Delegates to `mongo_uri.rs` (`tls`, `ssl`, `authSource`, `replicaSet`, `directConnection`) |
 | `sqlite://`, `file:` | `Sqlite` | `None` | Ignored | `:memory:` or normalized local OS path (`sqlite:///C:/db/app.sqlite` → `C:\db\app.sqlite` on Windows); `mode=ro` → `read_only = true` |
-| `s3://`, `minio://` | `Minio` | `443` / `9000` | `VerifyFull` (`https`) | Bucket from host/path, `region`, `endpoint`, `insecure=true` |
+| `s3://`, `minio://` | `Minio` | `443` / `9000` | `VerifyFull` (`https`) | **Only if compatible with the existing profile model.** Bucket from host/path, `region`, `endpoint`, `insecure=true` |
 
 #### 3.1.4 Rust Interface Specification (`crates/core/src/conn_uri.rs`)
 
@@ -429,7 +431,7 @@ Goal: Add a **Refresh Models** button + searchable dropdown directly inside `AiS
 | --- | --- | --- |
 | **Add** | `crates/ai/src/model_list.rs` | `ModelOption`, `fetch_models(provider, endpoint_url, secrets, cancel)`, provider-specific parsers, chat-model filters, deprecation sorting |
 | **Edit** | `crates/ai/src/lib.rs` | Export `pub mod model_list;` |
-| **Edit** | `crates/core/src/ai.rs` | Add optional **default** method on `AiAssistant`: `async fn list_models(&self, _cancel: CancellationToken) -> CoreResult<Vec<String>>` — *flag under "Ask first" before adding to `prism-core` public trait; alternative: expose via `ModelListRequest` helper in `prism-ai` wired from `crates/app/src/main.rs` into `AppServices` as a separate `Option<Arc<dyn Fn(...)>>` to avoid touching `AiAssistant`!* |
+| **Edit** | `crates/core/src/ai.rs` | **Do not modify `AiAssistant` public trait without explicit maintainer approval.** Default path: expose model listing through an independent service/callback wired in `crates/app/src/main.rs` into `AppServices` so `AiAssistant` remains untouched! |
 | **Edit** | `crates/ui/src/dialogs/ai_settings_dialog.rs` | Add **Refresh** button next to Model input, inline selectable model chip/popover list, spinner, error fallback, and preserve dirty-state guard on **Test tool calling** |
 
 #### 3.2.3 Provider Endpoint & Parsing Matrix
@@ -552,7 +554,7 @@ args = ["--mcp-stdio", "--env", "dev"]
 
 ---
 
-### 3.5 Everyday SQL & Data Ergonomics (Track 1B)
+### 3.5 Everyday SQL & Data Ergonomics (Phase 1D)
 
 1. **Workspace Tab & Editor Buffer Persistence:** Persist open SQL editor contents (non-empty unsaved tabs capped at 256 KiB each, scrubbed via `redact_secrets` only on export, stored locally mode `0600`) across app restarts in `session.json` sidecar files.
 2. **Saved Queries Folders & Tags:** Extend [query_history.rs](../crates/core/src/query_history.rs) `SavedQuery` with `#[serde(default)] folder: Option<String>` and `tags: Vec<String>`, plus folder filter chips in `history_view.rs` and `Ctrl+K` quick-run entries.
@@ -1409,14 +1411,15 @@ flowchart LR
 
 | Phase | Branch | Deliverables | Breaking Trait Changes? | Est. Effort |
 | --- | --- | --- | --- | ---: |
-| **0 (Cleanup)** | `chore/windows-packaging-and-cleanup` | Remove unused `tempfile` in `prism-terminal`, add `scripts/package-windows.ps1`, rebuild `Prism-Setup.exe` with `f6410f9` fixes | None | 0.5 day |
+| **0A (Audit & Baseline)** | *(read-only)* | Inspect Git state, working tree, divergence from `origin/main`, and run baseline quality gates (`fmt`, `check-tls-deps.sh`, `clippy`, `cargo test --workspace`). **No feature code.** | None | 0.25 day |
+| **0B (Packaging & Cleanup)** | `chore/windows-packaging-and-cleanup` | Remove unused `tempfile` warning in `prism-terminal` and add `scripts/package-windows.ps1` (distinct deliverable from 0A) | None | 0.25 day |
 | **1A** | `feat/conn-uri-parser` | `conn_uri.rs` + `ConnectionDialogView` Paste URI auto-fill + `ServicePicker` shortcut | None | 1 day |
-| **1B** | `feat/ai-model-picker-mcp-copy` | `model_list.rs` live `/models` dropdown + `mcp_config.rs` 1-click Copy MCP Config + Save & Test UX | None (avoid `AiAssistant` break via service callback or ask first) | 1–2 days |
+| **1B** | `feat/ai-model-picker-mcp-copy` | `model_list.rs` live `/models` dropdown (independent service/callback) + `mcp_config.rs` 1-click Copy MCP Config + Save & Test UX | None (`AiAssistant` untouched) | 1–2 days |
 | **1C** | `feat/ssh-tls-sni-parity` | `tls_server_name` in MySQL, MSSQL, Redis, MongoDB + tunneled **Test Connection** | None | 1–2 days |
 | **1D** | `feat/sql-ergonomics` | Unsaved SQL tab persistence, Saved Query folders/tags, ER Diagram Mermaid/SVG/PNG export | None | 2–3 days |
-| **2A** | `feat/cloud-core-digitalocean` | `crates/core/src/cloud.rs`, `CloudAccountProvider` (**Ask First!**), `crates/providers/digitalocean`, `CloudPanel`, `CloudImportDialog` | Yes (additive trait + `ServiceKind::DigitalOcean`) | 3–5 days |
-| **2B** | `feat/cloud-aws-sigv4` | `crates/providers/aws` (pure-Rust SigV4, STS, RDS, ElastiCache, EC2, EKS, S3, SQS, CloudWatch Logs, Lambda) + AWS Copilot/MCP read-only tools | Yes (`ServiceKind::Aws`, `AuthMethod::CloudAccessKey`/`AwsProfile`) | 1–2 weeks |
-| **2C** | `feat/cloud-gcp` & `feat/cloud-azure` | `crates/providers/gcp` (ring RS256 JWT + ADC) & `crates/providers/azure` (Entra ID + ARM + Log Analytics KQL) | Yes (`ServiceKind::Gcp`/`Azure`, auth variants) | 2–3 weeks |
+| **2A (Design Review Only)** | *(docs PR)* | Evaluate `CloudAccountProvider` contract (auth lifecycle, async, cancellation, pagination, rate limits, error mapping, capabilities, testability, compat, exhaustive matches) and **wait for explicit maintainer approval** — **zero public trait/enum code merged yet** | Design review gate | 0.5–1 day |
+| **2B (DigitalOcean Prototype)** | `feat/cloud-core-digitalocean` | **Starts only after Phase 2A approval.** Minimal read-only DigitalOcean discovery (PAT auth, account identity, Droplets, Managed DBs, K8s clusters, pagination, rate limits, mocked HTTP tests, permissions doc). **No AWS/GCP/Azure in this phase.** | Yes (additive trait + `ServiceKind::DigitalOcean`) | 3–5 days |
+| **2C (AWS / GCP / Azure)** | `feat/cloud-aws-sigv4`, `feat/cloud-gcp`, `feat/cloud-azure` | Pure-Rust AWS SigV4, GCP `ring` RS256 JWT + ADC, Azure Entra ID + ARM + Log Analytics KQL (separate PRs per vendor) | Yes (`ServiceKind::Aws`/`Gcp`/`Azure`, auth variants) | 3–5 weeks |
 | **3** | `feat/clickhouse` / `feat/kafka` / `feat/opensearch` | ClickHouse HTTP, Kafka REST/pure-Rust, OpenSearch REST | Yes (`ServiceKind` + `Dialect::ClickHouse`) | 2–3 weeks |
 | **4** | `feat/schema-diff-and-reports` | Dev-vs-Prod Schema Diff + safe migration SQL + Redacted Incident Report Exporter | None | 1 week |
 | **5** | `feat/auto-updater-and-packaging` | GitHub Releases auto-updater (`SHA256SUMS.txt`), Authenticode CI signing, Winget/Scoop/Homebrew/AppImage manifests | None | 1 week |
@@ -2105,3 +2108,145 @@ Get-ChildItem dist\*.exe | ForEach-Object {
 *Prism — Native Rust + GPUI Infrastructure Workbench · Pure `rustls` + `ring` · Zero Telemetry · Built by Ritesh Kumar Singh (`@neutron420`)*
 
 </div>
+
+---
+
+## 12. Autonomous Engineering Execution Protocol, Stop Conditions & PR Standard
+
+This section is the binding execution contract for human contributors and AI coding agents implementing the Prism `v0.2.0`+ roadmap defined in this document.
+
+### 12.1 Source of Truth & Inspection Rules
+
+1. Before writing any code, inspect:
+   - `AGENTS.md`, `SECURITY.md`, `CONTRIBUTING.md`
+   - Root `Cargo.toml` and `Cargo.lock`
+   - Existing crate architecture, tests, and `.github/workflows/*`
+   - `docs/CLOUD_PROVIDERS_PLAN.md`
+2. **The live repository is the implementation source of truth.** This document is the design reference. Never assume a planned file, struct, trait, function, or dependency already exists.
+3. If the repository differs from this specification, stop, investigate, and document the discrepancy before implementing.
+4. Work **incrementally**: finish **one phase**, verify every gate, report results, and **wait for maintainer review** before starting the next phase.
+
+### 12.2 Non-Negotiable Execution Rules
+
+- Preserve existing working functionality; never delete or rewrite unrelated code.
+- Never overwrite, discard, or force-push over user changes.
+- Never perform destructive Git operations (`reset --hard`, `push --force`, `clean -fd`) without explicit approval.
+- Never automatically merge PRs.
+- Never commit secrets, credentials, tokens, or private keys.
+- Never log raw connection URIs, passwords, PATs, or OAuth tokens (including in `Debug`, `Display`, or errors).
+- Never weaken TLS certificate verification, never use `danger_accept_invalid_certs`, and never bypass `known_hosts` verification.
+- Never introduce `openssl`, `openssl-sys`, `native-tls`, `aws-lc-rs`, `aws-lc-sys`, or official `aws-sdk-*` crates; preserve `rustls` + `ring`.
+- Do not introduce `unsafe` Rust or unnecessary dependencies.
+- Do not modify public `prism-core` traits without explicit maintainer approval.
+- Never report a test as passed unless it actually ran and exited `0`.
+
+### 12.3 Phase-by-Phase Execution Checklist & Acceptance Criteria
+
+#### Phase 0A — Repository Audit & Baseline Report *(Read-Only)*
+- Inspect current branch, commit hash, working tree cleanliness, divergence from `origin/main`, unique commits, and rebase safety.
+- Preserve uncommitted user changes; do **not** rebase automatically if conflicts or lost work are possible.
+- Fetch `origin/main` only when safe and appropriate.
+- Run and record exact baseline results (separating pre-existing failures from new regressions):
+  ```sh
+  cargo fmt --all -- --check
+  ./scripts/check-tls-deps.sh
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo test --workspace
+  ```
+- **Gate:** Deliver baseline Repository Health Report and wait for approval before starting Phase 0B or Phase 1A.
+
+#### Phase 0B — Packaging & Maintenance Cleanup (`chore/windows-packaging-and-cleanup`)
+- Distinct deliverable from Phase 0A (passing `fmt` and tests does not mark packaging complete).
+- Remove unused `tempfile` warning in `crates/terminal/Cargo.toml` (only if confirmed unused) and add `scripts/package-windows.ps1` matching `.github/workflows/release.yml`.
+- **Gate:** All §5 checks + icon resource verification pass.
+
+#### Phase 1A — Universal Connection URI Parser (`feat/conn-uri-parser`)
+- Audit existing connection handling and `crates/core/src/mongo_uri.rs`; reuse helpers without breaking existing MongoDB behavior.
+- Support: PostgreSQL, MySQL/MariaDB, MSSQL/SQL Server, Redis/`rediss`, MongoDB/`mongodb+srv`, SQLite/`file` (`:memory:` + Windows paths), and S3/MinIO **only if compatible with the existing profile model**.
+- Enforce strict scheme validation, IPv4/IPv6/hostname parsing, valid port range (`1..=65535`), percent-decoding (reject malformed `%ZZ`), empty Redis username, TLS mapping, safe notices, redacted `Debug`/`Display`/errors, raw URI input cleared immediately after form fill, and zero raw URI persistence.
+- Test parser independently (every scheme, malformed inputs, security/redaction, regressions) **before** wiring `connection_dialog.rs`.
+- **Acceptance:** All parser & existing MongoDB tests pass; zero password leaks; existing connection workflows intact; all quality gates green.
+
+#### Phase 1B — Live AI Model Picker + MCP Config Generator (`feat/ai-model-picker-mcp-copy`)
+- Keep both features in cleanly separated modules:
+  - **Model Picker (`crates/ai/src/model_list.rs`):** Live discovery for OpenAI-compatible, Gemini, Anthropic, Ollama, LM Studio (reusing `local_detect.rs` parsers), and CLI-managed providers. Filter non-chat models, sort sensibly, support manual entry, add **Refresh**, show loading/empty/error states, enforce **5-second timeout**, support `CancellationToken`, keep network I/O off the UI thread, redact keys from errors, and preserve the currently selected model when possible. Do **not** hardcode lists as a substitute for live discovery. Do **not** add a public `AiAssistant` trait method without explicit approval (prefer an independent service/callback).
+  - **MCP Config Generator (`crates/core/src/mcp_config.rs`):** Valid configs for Claude Desktop, Claude Code CLI, Cursor, Codex CLI, and VS Code with proper JSON/TOML escaping, Windows paths with spaces, macOS/Linux paths, explicit `--env` selection, zero embedded secrets, metadata-only + read-only guarantees, control-char rejection, preview + **Copy** in AI Settings, and **never** auto-executing generated configs.
+- **Acceptance:** All generated configs parse cleanly, Windows-space paths work, zero credentials exposed, existing MCP tests green, all quality gates green.
+
+#### Phase 1C — SSH & TLS SNI Parity (`feat/ssh-tls-sni-parity`)
+- Inspect PostgreSQL's `ServerNameOverrideVerifier` first.
+- Implement consistent SNI, hostname verification, certificate-chain validation, explicit timeouts, and cancellation across **MySQL**, **MSSQL**, **Redis**, and **MongoDB**.
+- Fix `ConnectionDialogView` **Test Connection** to open and reliably tear down a temporary SSH tunnel when SSH tunneling is enabled.
+- Never silently fall back to insecure TLS, never use `danger_accept_invalid_certs`, and never bypass `known_hosts`.
+- If a driver cannot safely support the required SNI override through its public API, **document the exact limitation** and evaluate a safe transport-level wrapper (`tokio_rustls`) before implementing any workaround.
+- **Acceptance:** Mocked SSH/TLS tests pass; live tests that cannot run in CI are explicitly documented; all quality gates green.
+
+#### Phase 2A — Cloud Provider Contract Review *(Design Gate — Zero Code)*
+- Review `CloudAccountProvider` against real `prism-core` capability traits and profile models:
+  - Authentication & credential lifecycle
+  - Async execution & `CancellationToken`
+  - Error handling & redaction
+  - Provider capabilities & extensibility
+  - Resource discovery, pagination & rate limiting
+  - API versioning
+  - Testability & mockability
+  - Backward compatibility, environment separation & read-only enforcement
+  - Relationship to `ConnectionProvider` and every affected public API / exhaustive match
+- Deliver a concise design review document and **stop for explicit maintainer approval**.
+- **Forbidden in Phase 2A:** Adding `CloudAccountProvider`, `as_cloud()`, or cloud `ServiceKind`/`AuthMethod` variants before approval is explicitly granted.
+
+#### Phase 2B — DigitalOcean Minimal Read-Only Discovery Prototype (`feat/cloud-core-digitalocean`)
+- **Starts only after Phase 2A approval.**
+- Implement minimal read-only DigitalOcean discovery using `prism-provider-http`:
+  - PAT authentication strictly via `SecretStore`/keyring (zero disk persistence, zero logging/`Debug`)
+  - Account identity validation
+  - Droplet, Managed Database, and Kubernetes cluster discovery
+  - Origin-pinned pagination, `429` rate-limit handling, timeouts & `CancellationToken`
+  - Clear authentication errors
+  - Zero resource mutations; never auto-import `Prod` resources as writable
+  - Mocked HTTP / fixture-based tests and documented required API permissions & limitations
+- **Out of scope for Phase 2B:** AWS, GCP, and Azure integrations.
+
+### 12.4 Mandatory Stop Conditions
+
+Immediately pause the affected task and request maintainer approval if:
+
+1. A public trait in `prism-core` must change.
+2. A new dependency violates or may violate the `rustls` + `ring` TLS policy.
+3. A breaking serialization change is required for `profiles.json`, `ai_settings.json`, `query_history.json`, or `session.json`.
+4. Existing uncommitted user changes conflict with the implementation.
+5. A secure TLS / hostname-verification implementation cannot be established.
+6. This specification conflicts with the live repository architecture.
+7. A destructive Git operation appears necessary.
+
+Never invent a workaround to bypass a stop condition.
+
+### 12.5 Pull Request Description Template (All 8 Required Sections)
+
+Every PR targeting `main` must include:
+
+```markdown
+## 1. Summary
+## 2. Motivation / Problem Solved
+## 3. Architecture Decisions
+## 4. Changed Files
+## 5. Security Considerations
+## 6. Tests Added
+## 7. Commands Executed & Exact Results
+## 8. Known Limitations
+```
+
+### 12.6 Phase Execution Report Template (Required After Every Phase)
+
+1. **Phase completed**
+2. **Git branch and commit**
+3. **Files added and modified**
+4. **New modules, interfaces, or features implemented**
+5. **Architecture decisions**
+6. **Tests executed and exact results**
+7. **Security findings and checks (`check-tls-deps.sh`, secret audit)**
+8. **Build failures or baseline issues (if any)**
+9. **PR URL (if created)**
+10. **Remaining tasks & proposed next action**
+
+> **Starting Point:** Begin with **repository inspection and Phase 0A only**. Report the baseline and proposed next action, then proceed one approved phase at a time.
