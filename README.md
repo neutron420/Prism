@@ -25,10 +25,12 @@
 
 | Service | Capabilities |
 | --- | --- |
-| **PostgreSQL** | SQL console, multi-result tabs, WHERE filter, FK navigation, ER diagrams, row counts, roles/grants DDL, tablespaces |
-| **SQL Server / MSSQL** | SQL console, Windows Auth & SQL Auth, ER diagrams, row counts, server/database principals, linked servers |
+| **PostgreSQL** | SQL console, SSH tunnel, multi-result tabs, WHERE filter, FK navigation, ER diagrams, row counts, roles/grants DDL, tablespaces |
+| **MySQL / MariaDB** | SQL console, SSH tunnel, `rustls` + `ring` TLS, ER diagrams, object inspection, inline cell editing, routines |
+| **SQLite** | Local file & `:memory:` databases, hard `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only`, ER diagrams, `EXPLAIN QUERY PLAN`, inline cell editing |
+| **SQL Server / MSSQL** | SQL console, SSH tunnel, Windows Auth & SQL Auth, ER diagrams, row counts, server/database principals, linked servers |
 | **MongoDB** | Find & aggregation pipelines, table & Extended JSON views, document CRUD, Atlas SRV & replica sets |
-| **Redis** | Key browser, scanner, inspector, command runner |
+| **Redis** | Key browser, scanner, inspector, command runner, `rediss://` TLS (`rustls` + `ring`) |
 | **RabbitMQ** | Queues, exchanges, bindings, message peek/publish |
 | **Kubernetes** | Resources, live pod logs, embedded ConPTY/PTY terminal with isolated `KUBECONFIG`, external terminal launcher |
 | **MinIO / S3** | Bucket/prefix browser, instant filter, structured CSV/TSV table preview, PDF/image/text preview with zoom/pan, upload/download |
@@ -46,14 +48,15 @@ Prism compiles to a single native binary with GPU-accelerated rendering (`gpui`)
 ## Highlights
 
 - **GPU-accelerated Islands UI (`gpui`)** with 5 built-in themes (Prism Dark, Prism Midnight, Prism Light, Tokyo Night, Catppuccin Mocha) and custom user themes (`themes/*.json`).
-- **Safety by default:** OS keyring secret storage, hard Read-Only mode, and Production write confirmation guardrails.
+- **Safety by default:** OS keyring secret storage, hard Read-Only mode, SSH bastion tunneling with `known_hosts` TOFU/mismatch verification (`russh` + `ring`), and Production write confirmation guardrails.
+- **Fast daily workflow:** `Ctrl+K` / `Ctrl+Shift+P` global Command Palette and redacted local Query History (`500` unpinned entries, pinning, opt-out toggle).
 - **Local migration:** import connections from DataGrip (`dataSources.xml` / clipboard) and DBeaver (`.dbp` / local workspace) without sending credentials over the network.
 - **Optional Prism Copilot:** read-only, metadata-only by default (`never_send_row_values: true`) cross-datasource AI assistant with automatic secret and PII redaction plus Production approval gates.
 - **Pure `rustls` + `ring` TLS stack:** zero OpenSSL or `aws-lc-rs` dependencies, verified in CI by `scripts/check-tls-deps.sh`.
 
 ## Download & Demo Mode
 
-Pre-built binaries for **Windows (x86_64)**, **macOS (Apple Silicon & Intel)**, and **Linux (x86_64 & ARM64)** are published on [GitHub Releases](https://github.com/neutron420/prism/releases/latest).
+Pre-built binaries for **Windows (x86_64)** (both portable `prism-windows-x86_64.exe` and per-user installer `Prism-Setup-<version>.exe`), **macOS (Apple Silicon & Intel)**, and **Linux (x86_64 & ARM64)** are published on [GitHub Releases](https://github.com/neutron420/prism/releases/latest).
 
 You can also try Prism with in-process demo providers and sample data, without any live services:
 
