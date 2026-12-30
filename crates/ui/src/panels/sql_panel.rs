@@ -636,7 +636,12 @@ fn format_page_size(limit: Option<usize>) -> String {
 }
 
 /// Writes `result` to `path` in `format`.
-fn write_export(path: &Path, format: ExportFormat, result: &TabularResult) -> CoreResult<()> {
+fn write_export(
+    path: &Path,
+    format: ExportFormat,
+    result: &TabularResult,
+    escape_formulas: bool,
+) -> CoreResult<()> {
     let file = std::fs::File::create(path)?;
     let mut writer = std::io::BufWriter::new(file);
     match format {
@@ -645,6 +650,7 @@ fn write_export(path: &Path, format: ExportFormat, result: &TabularResult) -> Co
             result,
             &CsvOptions {
                 bom: true,
+                escape_formulas,
                 ..CsvOptions::default()
             },
         )?,
@@ -769,6 +775,7 @@ pub struct SqlPanel {
     error_seq: u64,
     notice_seq: u64,
     banner_seq: u64,
+    csv_escape_formulas: bool,
     needs_connect: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -884,6 +891,7 @@ impl SqlPanel {
             error_seq: 0,
             notice_seq: 0,
             banner_seq: 0,
+            csv_escape_formulas: false,
             needs_connect: false,
             _subscriptions: Vec::new(),
         };
@@ -3709,8 +3717,8 @@ impl SqlPanel {
                 }
             };
 
-            let write = this.update(cx, |_, cx| {
-                Self::spawn_export_write(path, format, result, cx)
+            let write = this.update(cx, |this, cx| {
+                Self::spawn_export_write(path, format, result, this.csv_escape_formulas, cx)
             });
             let Ok(write) = write else {
                 return;
@@ -3725,9 +3733,12 @@ impl SqlPanel {
         path: PathBuf,
         format: ExportFormat,
         result: Arc<TabularResult>,
+        escape_formulas: bool,
         cx: &mut Context<Self>,
     ) -> Task<CoreResult<()>> {
-        runtime::spawn_blocking_io(cx, move || write_export(&path, format, &result))
+        runtime::spawn_blocking_io(cx, move || {
+            write_export(&path, format, &result, escape_formulas)
+        })
     }
 
     fn report_export(
@@ -4695,6 +4706,32 @@ impl SqlPanel {
                     .into_any_element()
             };
 
+        let safe_csv_tooltip = if self.csv_escape_formulas {
+            "CSV formula protection ON: cells starting with =, +, -, @, tab, or CR are prefixed with ' (click to disable)"
+        } else {
+            "CSV formula protection OFF: click to prefix =, +, -, @, tab, or CR cells with ' during CSV export"
+        };
+        let safe_csv_button = {
+            let button = Button::new("sql-export-csv-safe")
+                .xsmall()
+                .icon(Icon::from(if self.csv_escape_formulas {
+                    Lucide::Lock
+                } else {
+                    Lucide::SquareFunction
+                }))
+                .label("Safe")
+                .tooltip(safe_csv_tooltip)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.csv_escape_formulas = !this.csv_escape_formulas;
+                    cx.notify();
+                }));
+            if self.csv_escape_formulas {
+                button.primary()
+            } else {
+                button.ghost()
+            }
+        };
+
         let left = h_flex()
             .min_w_0()
             .flex_shrink_0()
@@ -4777,6 +4814,7 @@ impl SqlPanel {
                         this.export(ExportFormat::Csv, window, cx);
                     })),
             )
+            .child(safe_csv_button)
             .child(
                 Button::new("sql-export-json")
                     .ghost()
@@ -9555,7 +9593,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let path = directory.path().join("query.csv");
 
-        write_export(&path, ExportFormat::Csv, &result).expect("csv export");
+        write_export(&path, ExportFormat::Csv, &result, false).expect("csv export");
         let bytes = std::fs::read(&path).expect("read csv");
         assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);
         assert_eq!(
@@ -9565,12 +9603,37 @@ mod tests {
     }
 
     #[test]
+    fn csv_export_formula_protection_is_opt_in() {
+        let result = TabularResult::new(
+            vec![ColumnMeta::new("expr")],
+            vec![vec![CellValue::text("=1+1")]],
+        );
+        let directory = tempfile::tempdir().expect("temp dir");
+        let plain_path = directory.path().join("plain.csv");
+        let safe_path = directory.path().join("safe.csv");
+
+        write_export(&plain_path, ExportFormat::Csv, &result, false).expect("plain csv export");
+        write_export(&safe_path, ExportFormat::Csv, &result, true).expect("safe csv export");
+
+        let plain = std::fs::read(&plain_path).expect("read plain");
+        let safe = std::fs::read(&safe_path).expect("read safe");
+        assert_eq!(
+            String::from_utf8(plain[3..].to_vec()).unwrap(),
+            "expr\r\n=1+1\r\n"
+        );
+        assert_eq!(
+            String::from_utf8(safe[3..].to_vec()).unwrap(),
+            "expr\r\n'=1+1\r\n"
+        );
+    }
+
+    #[test]
     fn json_export_writes_an_array_of_objects() {
         let result = TabularResult::new(vec![ColumnMeta::new("id")], vec![vec![CellValue::Int(7)]]);
         let directory = tempfile::tempdir().expect("temp dir");
         let path = directory.path().join("query.json");
 
-        write_export(&path, ExportFormat::Json, &result).expect("json export");
+        write_export(&path, ExportFormat::Json, &result, false).expect("json export");
         let parsed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read json")).unwrap();
         assert_eq!(parsed, serde_json::json!([{ "id": 7 }]));
