@@ -20,7 +20,7 @@ use prism_ui::icons::PrismIcons;
 use prism_ui::panels::k8s_terminal_panel::TerminalServices;
 use prism_ui::runtime::TokioRuntime;
 use prism_ui::session::{LoadOutcome, SessionStore, SharedSessionStore, resolve_window_bounds};
-use prism_ui::state::AppServices;
+use prism_ui::state::{AiModelDiscovery, AiModelListOutcome, AiModelOption, AppServices};
 use prism_ui::workspace_view::WorkspaceView;
 use tracing_subscriber::EnvFilter;
 
@@ -204,6 +204,56 @@ fn main() {
     } else {
         Arc::new(OpenAiAssistant::open_default(secrets.clone()))
     };
+    let model_discovery = if demo {
+        AiModelDiscovery::new(Arc::new(|provider, _, _, _| {
+            Box::pin(async move {
+                if provider.is_cli() {
+                    Ok(AiModelListOutcome::CliManaged)
+                } else {
+                    Ok(AiModelListOutcome::Models(vec![AiModelOption {
+                        id: provider.default_model().to_string(),
+                        display_name: Some(format!("{} (demo)", provider.default_model())),
+                    }]))
+                }
+            })
+        }))
+    } else {
+        let discovery_secrets = secrets.clone();
+        AiModelDiscovery::new(Arc::new(
+            move |provider, endpoint_url, inline_key, cancel| {
+                let secrets = discovery_secrets.clone();
+                Box::pin(async move {
+                    let outcome = prism_ai::model_list::fetch_models(
+                        provider,
+                        &endpoint_url,
+                        inline_key.as_deref(),
+                        secrets,
+                        cancel,
+                    )
+                    .await?;
+                    Ok(match outcome {
+                        prism_ai::model_list::ModelListOutcome::Models(models) => {
+                            AiModelListOutcome::Models(
+                                models
+                                    .into_iter()
+                                    .map(|model| AiModelOption {
+                                        id: model.id,
+                                        display_name: model.display_name,
+                                    })
+                                    .collect(),
+                            )
+                        }
+                        prism_ai::model_list::ModelListOutcome::UnsupportedEndpoint => {
+                            AiModelListOutcome::UnsupportedEndpoint
+                        }
+                        prism_ai::model_list::ModelListOutcome::CliManaged => {
+                            AiModelListOutcome::CliManaged
+                        }
+                    })
+                })
+            },
+        ))
+    };
     let services = AppServices {
         profiles,
         secrets,
@@ -233,6 +283,7 @@ fn main() {
                 }
             }));
             drop(sweep_handle);
+            cx.set_global(model_discovery);
             cx.set_global(services);
             let terminal_backend: Arc<dyn TerminalBackend> = if demo {
                 Arc::new(demo::DemoTerminalBackend::new())

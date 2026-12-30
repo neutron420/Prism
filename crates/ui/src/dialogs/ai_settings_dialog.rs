@@ -19,10 +19,49 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use prism_core::{AiAssistant, AiConfig, AiProviderKind, CancellationToken, ToolCallingSupport};
+use prism_core::{
+    AiAssistant, AiConfig, AiProviderKind, CancellationToken, Environment, MCP_SESSION_TOKEN_ENV,
+    McpClientTarget, ToolCallingSupport, render_mcp_config, render_mcp_config_with_env_refs,
+};
 
 use crate::runtime;
-use crate::state::AppServices;
+use crate::state::{AiModelDiscovery, AiModelListOutcome, AiModelOption, AppServices};
+
+const MAX_VISIBLE_MODEL_CHIPS: usize = 16;
+
+/// UI state of the live `/models` discovery picker.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum ModelFetchState {
+    #[default]
+    Idle,
+    Loading,
+    Loaded(Vec<AiModelOption>),
+    UnsupportedEndpoint,
+    CliManaged,
+    Error(String),
+}
+
+fn default_prism_exe_path() -> String {
+    std::env::current_exe()
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())
+        .filter(|path| !path.trim().is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "prism.exe".to_string()
+            } else {
+                "prism".to_string()
+            }
+        })
+}
+
+fn env_label(env: Environment) -> &'static str {
+    match env {
+        Environment::Dev => "Dev",
+        Environment::Test => "Test",
+        Environment::Prod => "Prod",
+    }
+}
 
 /// One quick-select preset shown in the AI settings dialog.
 #[derive(Clone, Copy)]
@@ -210,11 +249,21 @@ fn build_saved_config(
 /// Dialog view for editing AI settings.
 pub struct AiSettingsDialogView {
     ai: Arc<dyn AiAssistant>,
+    model_discovery: Option<AiModelDiscovery>,
     form: AiSettingsForm,
     endpoint: Entity<InputState>,
     model: Entity<InputState>,
     cli_path: Entity<InputState>,
     api_key: Entity<InputState>,
+    model_fetch_state: ModelFetchState,
+    model_fetch_gen: u64,
+    model_fetch_cancel: Option<CancellationToken>,
+    mcp_open: bool,
+    mcp_env: Environment,
+    mcp_target: McpClientTarget,
+    mcp_include_session_token_ref: bool,
+    mcp_exe_path: String,
+    mcp_copy_feedback: Option<(bool, String)>,
     tool_calling: ToolCallingSupport,
     testing_tool_calling: bool,
     tool_calling_error: Option<String>,
@@ -224,11 +273,25 @@ pub struct AiSettingsDialogView {
     focus_handle: FocusHandle,
 }
 
+impl Drop for AiSettingsDialogView {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.model_fetch_cancel.take() {
+            cancel.cancel();
+        }
+    }
+}
+
 impl AiSettingsDialogView {
     /// Builds the dialog from the currently active AI configuration.
     pub fn new(ai: Arc<dyn AiAssistant>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = ai.config();
         let form = AiSettingsForm::from_config(&config);
+        let model_discovery = cx.try_global::<AiModelDiscovery>().cloned();
+        let model_fetch_state = if form.provider.is_cli() {
+            ModelFetchState::CliManaged
+        } else {
+            ModelFetchState::Idle
+        };
         let tool_calling = config.tool_calling;
         let endpoint = cx.new(|cx| {
             InputState::new(window, cx)
@@ -252,11 +315,21 @@ impl AiSettingsDialogView {
         });
         Self {
             ai,
+            model_discovery,
             form,
             endpoint,
             model,
             cli_path,
             api_key,
+            model_fetch_state,
+            model_fetch_gen: 0,
+            model_fetch_cancel: None,
+            mcp_open: false,
+            mcp_env: Environment::Dev,
+            mcp_target: McpClientTarget::ClaudeDesktop,
+            mcp_include_session_token_ref: false,
+            mcp_exe_path: default_prism_exe_path(),
+            mcp_copy_feedback: None,
             tool_calling,
             testing_tool_calling: false,
             tool_calling_error: None,
@@ -273,6 +346,15 @@ impl AiSettingsDialogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(cancel) = self.model_fetch_cancel.take() {
+            cancel.cancel();
+        }
+        self.model_fetch_gen = self.model_fetch_gen.wrapping_add(1);
+        self.model_fetch_state = if preset.provider.is_cli() {
+            ModelFetchState::CliManaged
+        } else {
+            ModelFetchState::Idle
+        };
         self.form.provider = preset.provider;
         self.form.endpoint_url = preset.endpoint_url.to_string();
         self.form.model = preset.model.to_string();
@@ -285,6 +367,132 @@ impl AiSettingsDialogView {
         self.model.update(cx, |state, cx| {
             state.set_value(preset.model, window, cx);
         });
+        cx.notify();
+    }
+
+    /// Queries the active provider endpoint for live chat models off the UI thread.
+    pub fn refresh_models(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.model_fetch_cancel.take() {
+            cancel.cancel();
+        }
+        self.model_fetch_gen = self.model_fetch_gen.wrapping_add(1);
+        let generation = self.model_fetch_gen;
+        self.sync_form(cx);
+
+        if self.form.provider.is_cli() {
+            self.model_fetch_state = ModelFetchState::CliManaged;
+            cx.notify();
+            return;
+        }
+
+        let endpoint_url = self
+            .form
+            .endpoint_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if endpoint_url.is_empty()
+            || !(endpoint_url.starts_with("http://") || endpoint_url.starts_with("https://"))
+        {
+            self.model_fetch_state = ModelFetchState::Error(
+                "Enter a valid http:// or https:// endpoint URL first.".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+
+        let Some(discovery) = self.model_discovery.clone() else {
+            self.model_fetch_state = ModelFetchState::Error(
+                "Live model discovery is unavailable — enter a model name manually.".to_string(),
+            );
+            cx.notify();
+            return;
+        };
+
+        let inline_api_key = {
+            let trimmed = self.form.api_key.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let provider = self.form.provider;
+        let cancel = CancellationToken::new();
+        self.model_fetch_cancel = Some(cancel.clone());
+        self.model_fetch_state = ModelFetchState::Loading;
+        cx.notify();
+
+        let task = runtime::spawn_io(cx, async move {
+            discovery
+                .fetch(provider, endpoint_url, inline_api_key, cancel)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.model_fetch_gen != generation {
+                    return;
+                }
+                this.model_fetch_cancel = None;
+                this.model_fetch_state = match outcome {
+                    Ok(AiModelListOutcome::Models(models)) => ModelFetchState::Loaded(models),
+                    Ok(AiModelListOutcome::UnsupportedEndpoint) => {
+                        ModelFetchState::UnsupportedEndpoint
+                    }
+                    Ok(AiModelListOutcome::CliManaged) => ModelFetchState::CliManaged,
+                    Err(prism_core::CoreError::Cancelled) => ModelFetchState::Idle,
+                    Err(err) => ModelFetchState::Error(err.to_string()),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_model_fetch(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.model_fetch_cancel.take() {
+            cancel.cancel();
+        }
+        self.model_fetch_gen = self.model_fetch_gen.wrapping_add(1);
+        self.model_fetch_state = ModelFetchState::Idle;
+        cx.notify();
+    }
+
+    fn select_model(&mut self, model_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.form.model = model_id.clone();
+        self.model.update(cx, |state, cx| {
+            state.set_value(model_id, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn current_mcp_snippet(&self) -> Result<prism_core::McpSnippet, prism_core::McpConfigError> {
+        if self.mcp_include_session_token_ref {
+            render_mcp_config_with_env_refs(
+                self.mcp_target,
+                &self.mcp_exe_path,
+                self.mcp_env,
+                &[MCP_SESSION_TOKEN_ENV],
+            )
+        } else {
+            render_mcp_config(self.mcp_target, &self.mcp_exe_path, self.mcp_env)
+        }
+    }
+
+    fn copy_mcp_config(&mut self, cx: &mut Context<Self>) {
+        match self.current_mcp_snippet() {
+            Ok(snippet) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(snippet.content));
+                self.mcp_copy_feedback = Some((
+                    false,
+                    format!(
+                        "Copied {} config ({}).",
+                        snippet.target.label(),
+                        env_label(snippet.environment)
+                    ),
+                ));
+            }
+            Err(err) => {
+                self.mcp_copy_feedback = Some((true, err.to_string()));
+            }
+        }
         cx.notify();
     }
 
@@ -524,11 +732,136 @@ impl Render for AiSettingsDialogView {
                         .child(div().text_xs().text_color(theme.muted_foreground).child(
                             "Uses your existing local sign-in via read-only MCP tools \
                                      (`prism --mcp-stdio`). Built-in shell/edit/web tools are \
-                                     disabled. Prism never reads or stores CLI tokens.",
+                                     disabled. Prism never reads or stores CLI tokens. The active \
+                                     model is managed by the CLI.",
                         )),
                 )
             })
             .when(!self.form.provider.is_cli(), |this| {
+                let loading_models = matches!(self.model_fetch_state, ModelFetchState::Loading);
+                let typed_model = self.model.read(cx).value().trim().to_string();
+                let picker_feedback: Option<AnyElement> = match &self.model_fetch_state {
+                    ModelFetchState::Idle => None,
+                    ModelFetchState::Loading => Some(
+                        h_flex()
+                            .id("ai-models-loading")
+                            .debug_selector(|| "ai-models-loading".to_string())
+                            .gap_2()
+                            .items_center()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(Spinner::new().xsmall())
+                            .child("Fetching models (timeout 5s)…")
+                            .into_any_element(),
+                    ),
+                    ModelFetchState::CliManaged => Some(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Model is managed by the local CLI.")
+                            .into_any_element(),
+                    ),
+                    ModelFetchState::UnsupportedEndpoint => Some(
+                        div()
+                            .id("ai-models-unsupported")
+                            .debug_selector(|| "ai-models-unsupported".to_string())
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "Endpoint does not expose /models — enter a model name manually.",
+                            )
+                            .into_any_element(),
+                    ),
+                    ModelFetchState::Error(message) => Some(
+                        div()
+                            .id("ai-models-error")
+                            .debug_selector(|| "ai-models-error".to_string())
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme.danger)
+                            .child(message.clone())
+                            .into_any_element(),
+                    ),
+                    ModelFetchState::Loaded(models) if models.is_empty() => Some(
+                        div()
+                            .id("ai-models-empty")
+                            .debug_selector(|| "ai-models-empty".to_string())
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("No chat models returned — enter a model name manually.")
+                            .into_any_element(),
+                    ),
+                    ModelFetchState::Loaded(models) => {
+                        let typed_listed = typed_model.is_empty()
+                            || models.iter().any(|model| model.id == typed_model);
+                        let visible: Vec<&AiModelOption> =
+                            models.iter().take(MAX_VISIBLE_MODEL_CHIPS).collect();
+                        let hidden_count = models.len().saturating_sub(visible.len());
+                        Some(
+                            v_flex()
+                                .id("ai-models-list")
+                                .debug_selector(|| "ai-models-list".to_string())
+                                .gap_1p5()
+                                .w_full()
+                                .min_w_0()
+                                .child(
+                                    h_flex().flex_wrap().gap_1().w_full().children(
+                                        visible.into_iter().enumerate().map(|(index, option)| {
+                                            let is_selected = option.id == typed_model;
+                                            let model_id = option.id.clone();
+                                            let chip_label = option
+                                                .display_name
+                                                .clone()
+                                                .unwrap_or_else(|| option.id.clone());
+                                            let chip_id = format!("ai-model-option-{index}");
+                                            let chip_selector = chip_id.clone();
+                                            let mut btn = Button::new(chip_id)
+                                                .xsmall()
+                                                .label(chip_label)
+                                                .debug_selector(move || chip_selector.clone())
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.select_model(model_id.clone(), window, cx);
+                                                }));
+                                            if is_selected {
+                                                btn = btn.primary();
+                                            } else {
+                                                btn = btn.outline();
+                                            }
+                                            btn
+                                        }),
+                                    ),
+                                )
+                                .when(hidden_count > 0, |this| {
+                                    this.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!(
+                                                "Showing first {} of {} models — type above to specify any model.",
+                                                MAX_VISIBLE_MODEL_CHIPS,
+                                                models.len()
+                                            )),
+                                    )
+                                })
+                                .when(!typed_listed, |this| {
+                                    this.child(
+                                        div()
+                                            .id("ai-model-not-listed")
+                                            .debug_selector(|| "ai-model-not-listed".to_string())
+                                            .text_xs()
+                                            .text_color(theme.warning)
+                                            .child(
+                                                "Model not listed by this endpoint — it may be \
+                                                 deprecated or unavailable.",
+                                            ),
+                                    )
+                                })
+                                .into_any_element(),
+                        )
+                    }
+                };
+
                 this.child(
                     v_flex()
                         .gap_1()
@@ -543,7 +876,39 @@ impl Render for AiSettingsDialogView {
                         .w_full()
                         .min_w_0()
                         .child(section_label("Model", cx))
-                        .child(Input::new(&self.model).w_full()),
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_2()
+                                .items_center()
+                                .child(div().flex_1().min_w_0().child(Input::new(&self.model).w_full()))
+                                .when(loading_models, |row| {
+                                    row.child(
+                                        Button::new("ai-models-cancel")
+                                            .outline()
+                                            .small()
+                                            .label("Cancel")
+                                            .debug_selector(|| "ai-models-cancel".to_string())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_model_fetch(cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("ai-models-refresh")
+                                        .outline()
+                                        .small()
+                                        .label("Refresh")
+                                        .loading(loading_models)
+                                        .disabled(loading_models)
+                                        .debug_selector(|| "ai-models-refresh".to_string())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_models(cx);
+                                        })),
+                                ),
+                        )
+                        .when_some(picker_feedback, |col, node| col.child(node)),
                 )
                 .child(
                     v_flex()
@@ -615,6 +980,7 @@ impl Render for AiSettingsDialogView {
                         )
                     }),
             )
+            .child(self.render_mcp_export_card(cx))
             .when_some(self.save_error.clone(), |this, error| {
                 this.child(
                     div()
@@ -628,6 +994,188 @@ impl Render for AiSettingsDialogView {
                         .text_sm()
                         .text_color(theme.danger)
                         .child(error),
+                )
+            })
+    }
+}
+
+impl AiSettingsDialogView {
+    fn render_mcp_export_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let mcp_open = self.mcp_open;
+        let snippet_result = mcp_open.then(|| self.current_mcp_snippet());
+
+        v_flex()
+            .id("ai-mcp-card")
+            .debug_selector(|| "ai-mcp-card".to_string())
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .p_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary.opacity(0.3))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        Button::new("ai-mcp-toggle")
+                            .ghost()
+                            .xsmall()
+                            .label(if mcp_open {
+                                "Hide External MCP Clients"
+                            } else {
+                                "External MCP Clients (Claude Desktop, Cursor, Codex, VS Code)"
+                            })
+                            .debug_selector(|| "ai-mcp-toggle".to_string())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mcp_open = !this.mcp_open;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when_some(snippet_result, |card, snippet_result| {
+                card.child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .w_full()
+                        .child(section_label("Env:", cx))
+                        .children(Environment::ALL.into_iter().map(|env| {
+                            let selected = self.mcp_env == env;
+                            let id = format!("ai-mcp-env-{}", env_label(env).to_lowercase());
+                            let selector = id.clone();
+                            let mut btn = Button::new(id)
+                                .xsmall()
+                                .label(env_label(env))
+                                .debug_selector(move || selector.clone())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mcp_env = env;
+                                    this.mcp_copy_feedback = None;
+                                    cx.notify();
+                                }));
+                            if selected {
+                                btn = btn.primary();
+                            } else {
+                                btn = btn.outline();
+                            }
+                            btn
+                        }))
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("ai-mcp-copy")
+                                .primary()
+                                .xsmall()
+                                .label("Copy MCP Config")
+                                .debug_selector(|| "ai-mcp-copy".to_string())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_mcp_config(cx);
+                                })),
+                        ),
+                )
+                .child(h_flex().flex_wrap().gap_1().w_full().children(
+                    McpClientTarget::ALL.into_iter().map(|target| {
+                        let selected = self.mcp_target == target;
+                        let id = match target {
+                            McpClientTarget::ClaudeDesktop => "ai-mcp-client-claude-desktop",
+                            McpClientTarget::ClaudeCode => "ai-mcp-client-claude-code",
+                            McpClientTarget::Cursor => "ai-mcp-client-cursor",
+                            McpClientTarget::CodexCli => "ai-mcp-client-codex-cli",
+                            McpClientTarget::VsCode => "ai-mcp-client-vscode",
+                        };
+                        let mut btn = Button::new(id)
+                            .xsmall()
+                            .label(target.label())
+                            .debug_selector(move || id.to_string())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.mcp_target = target;
+                                this.mcp_copy_feedback = None;
+                                cx.notify();
+                            }));
+                        if selected {
+                            btn = btn.primary();
+                        } else {
+                            btn = btn.outline();
+                        }
+                        btn
+                    }),
+                ))
+                .child(
+                    Checkbox::new("ai-mcp-session-token-ref")
+                        .checked(self.mcp_include_session_token_ref)
+                        .label("Include PRISM_MCP_SESSION_TOKEN env reference (no secret value)")
+                        .on_change(cx.listener(|this, checked, _, cx| {
+                            this.mcp_include_session_token_ref = *checked;
+                            this.mcp_copy_feedback = None;
+                            cx.notify();
+                        })),
+                )
+                .when(self.mcp_env == Environment::Prod, |col| {
+                    col.child(
+                        div()
+                            .id("ai-mcp-prod-warning")
+                            .debug_selector(|| "ai-mcp-prod-warning".to_string())
+                            .text_xs()
+                            .text_color(theme.warning)
+                            .child("Prod MCP is metadata-only and fails closed on row/log reads."),
+                    )
+                })
+                .child(match snippet_result {
+                    Ok(snippet) => {
+                        v_flex()
+                            .gap_1()
+                            .w_full()
+                            .min_w_0()
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                format!("{} · {}", snippet.format.label(), snippet.file_hint),
+                            ))
+                            .child(
+                                div()
+                                    .id("ai-mcp-preview")
+                                    .debug_selector(|| "ai-mcp-preview".to_string())
+                                    .w_full()
+                                    .min_w_0()
+                                    .p_2()
+                                    .rounded(px(6.))
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_xs()
+                                    .child(snippet.content),
+                            )
+                            .into_any_element()
+                    }
+                    Err(err) => div()
+                        .id("ai-mcp-error")
+                        .debug_selector(|| "ai-mcp-error".to_string())
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(err.to_string())
+                        .into_any_element(),
+                })
+                .when_some(
+                    self.mcp_copy_feedback.clone(),
+                    |col, (is_error, msg)| {
+                        col.child(
+                            div()
+                                .id("ai-mcp-status")
+                                .debug_selector(|| "ai-mcp-status".to_string())
+                                .text_xs()
+                                .text_color(if is_error {
+                                    theme.danger
+                                } else {
+                                    theme.success
+                                })
+                                .child(msg),
+                        )
+                    },
                 )
             })
     }
@@ -1037,5 +1585,219 @@ mod tests {
             AiProviderKind::OpenAiCompatible,
             "dirty probe must not mutate saved config"
         );
+    }
+
+    #[gpui_kit::test]
+    fn model_picker_covers_loading_cancel_success_empty_unsupported_error_and_cli(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Mutex;
+
+        use crate::state::{AiModelDiscovery, AiModelListOutcome, AiModelOption};
+
+        cx.executor().allow_parking();
+        let ai = Arc::new(crate::test_support::TestAiAssistant::new());
+        let scripted: Arc<Mutex<Result<AiModelListOutcome, String>>> =
+            Arc::new(Mutex::new(Ok(AiModelListOutcome::Models(vec![
+                AiModelOption {
+                    id: "gpt-4.1-mini".to_string(),
+                    display_name: None,
+                },
+                AiModelOption {
+                    id: "gpt-4o-mini".to_string(),
+                    display_name: None,
+                },
+            ]))));
+        let wait_for_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let scripted_cb = scripted.clone();
+        let wait_cb = wait_for_cancel.clone();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            cx.set_global(TokioRuntime::new().expect("test I/O runtime"));
+            cx.set_global(AiModelDiscovery::new(Arc::new(
+                move |provider, _, _, cancel| {
+                    let scripted = scripted_cb.clone();
+                    let wait = wait_cb.load(std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async move {
+                        if provider.is_cli() {
+                            return Ok(AiModelListOutcome::CliManaged);
+                        }
+                        if wait {
+                            cancel.cancelled().await;
+                            return Err(prism_core::CoreError::Cancelled);
+                        }
+                        scripted
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .map_err(prism_core::CoreError::Auth)
+                    })
+                },
+            )));
+        });
+
+        let captured: Rc<RefCell<Option<Entity<AiSettingsDialogView>>>> = Rc::default();
+        let capture = captured.clone();
+        let ai_for_view = ai.clone();
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| AiSettingsDialogView::new(ai_for_view.clone(), window, cx));
+            *capture.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = captured.borrow_mut().take().unwrap();
+
+        // Loading + cancel
+        wait_for_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        render(vcx);
+        vcx.update(|window, cx| window.click("ai-models-refresh", cx));
+        render(vcx);
+        assert!(vcx.debug_bounds("ai-models-loading").is_some());
+        assert!(vcx.debug_bounds("ai-models-cancel").is_some());
+        vcx.update(|window, cx| window.click("ai-models-cancel", cx));
+        render(vcx);
+        assert!(matches!(
+            view.read_with(vcx, |v, _| v.model_fetch_state.clone()),
+            super::ModelFetchState::Idle
+        ));
+
+        // Success + select model pill
+        wait_for_cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+        vcx.update(|window, cx| window.click("ai-models-refresh", cx));
+        settle(vcx, |vcx| {
+            view.read_with(vcx, |v, _| {
+                matches!(v.model_fetch_state, super::ModelFetchState::Loaded(_))
+            })
+        });
+        render(vcx);
+        assert!(vcx.debug_bounds("ai-models-list").is_some());
+        vcx.update(|window, cx| window.click("ai-model-option-0", cx));
+        render(vcx);
+        assert_eq!(
+            view.read_with(vcx, |v, cx| v.model.read(cx).value().to_string()),
+            "gpt-4.1-mini"
+        );
+
+        // Missing typed model shows amber warning
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.model.update(cx, |input, cx| {
+                    input.set_value("legacy-deprecated-model", window, cx);
+                });
+                cx.notify();
+            });
+        });
+        render(vcx);
+        assert!(vcx.debug_bounds("ai-model-not-listed").is_some());
+
+        // Empty list
+        *scripted.lock().unwrap() = Ok(AiModelListOutcome::Models(Vec::new()));
+        vcx.update(|window, cx| window.click("ai-models-refresh", cx));
+        settle(vcx, |vcx| {
+            view.read_with(vcx, |v, _| {
+                matches!(
+                    v.model_fetch_state,
+                    super::ModelFetchState::Loaded(ref items) if items.is_empty()
+                )
+            })
+        });
+        render(vcx);
+        assert!(vcx.debug_bounds("ai-models-empty").is_some());
+
+        // Unsupported endpoint (404)
+        *scripted.lock().unwrap() = Ok(AiModelListOutcome::UnsupportedEndpoint);
+        vcx.update(|window, cx| window.click("ai-models-refresh", cx));
+        settle(vcx, |vcx| {
+            view.read_with(vcx, |v, _| {
+                matches!(
+                    v.model_fetch_state,
+                    super::ModelFetchState::UnsupportedEndpoint
+                )
+            })
+        });
+        render(vcx);
+        assert!(vcx.debug_bounds("ai-models-unsupported").is_some());
+
+        // Error state keeps manual entry intact
+        *scripted.lock().unwrap() = Err("Authentication failed (HTTP 401).".to_string());
+        vcx.update(|window, cx| window.click("ai-models-refresh", cx));
+        settle(vcx, |vcx| {
+            view.read_with(vcx, |v, _| {
+                matches!(v.model_fetch_state, super::ModelFetchState::Error(_))
+            })
+        });
+        render(vcx);
+        assert!(vcx.debug_bounds("ai-models-error").is_some());
+
+        // CLI preset hides Refresh and reports CLI-managed
+        vcx.update(|window, cx| window.click("preset-claude-cli", cx));
+        render(vcx);
+        assert!(vcx.debug_bounds("ai-models-refresh").is_none());
+        assert!(matches!(
+            view.read_with(vcx, |v, _| v.model_fetch_state.clone()),
+            super::ModelFetchState::CliManaged
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn mcp_config_card_previews_copies_and_reports_errors(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            cx.set_global(TokioRuntime::new().expect("test I/O runtime"));
+        });
+        let ai = Arc::new(crate::test_support::TestAiAssistant::new());
+        let captured: Rc<RefCell<Option<Entity<AiSettingsDialogView>>>> = Rc::default();
+        let capture = captured.clone();
+        let ai_for_view = ai.clone();
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| AiSettingsDialogView::new(ai_for_view.clone(), window, cx));
+            *capture.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = captured.borrow_mut().take().unwrap();
+
+        render(vcx);
+        vcx.update(|window, cx| window.click("ai-mcp-toggle", cx));
+        render(vcx);
+        assert!(vcx.debug_bounds("ai-mcp-preview").is_some());
+
+        vcx.update(|window, cx| window.click("ai-mcp-env-prod", cx));
+        vcx.update(|window, cx| window.click("ai-mcp-client-codex-cli", cx));
+        vcx.update(|window, cx| window.click("ai-mcp-session-token-ref", cx));
+        render(vcx);
+        assert!(vcx.debug_bounds("ai-mcp-prod-warning").is_some());
+
+        vcx.update(|window, cx| window.click("ai-mcp-copy", cx));
+        render(vcx);
+        let copied = vcx.update(|_, cx| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default()
+        });
+        assert!(copied.contains("[mcp_servers.prism_prod]"), "{copied}");
+        assert!(copied.contains("PRISM_MCP_SESSION_TOKEN"), "{copied}");
+        let (is_err, msg) = view
+            .read_with(vcx, |v, _| v.mcp_copy_feedback.clone())
+            .expect("copy feedback set");
+        assert!(!is_err);
+        assert!(msg.contains("Copied Codex CLI config (Prod)."), "{msg}");
+
+        // Invalid executable path reports inline error instead of copying.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.mcp_exe_path = "bad\npath.exe".to_string();
+                cx.notify();
+            });
+        });
+        render(vcx);
+        assert!(vcx.debug_bounds("ai-mcp-error").is_some());
+        vcx.update(|window, cx| window.click("ai-mcp-copy", cx));
+        render(vcx);
+        let (is_err, _) = view
+            .read_with(vcx, |v, _| v.mcp_copy_feedback.clone())
+            .expect("error feedback set");
+        assert!(is_err);
     }
 }

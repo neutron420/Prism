@@ -36,6 +36,7 @@ mod history;
 mod investigate;
 pub mod local_detect;
 pub mod mcp;
+pub mod model_list;
 mod policy;
 mod redact;
 mod render;
