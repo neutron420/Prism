@@ -3,6 +3,7 @@
 //! Prism application entry point.
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::component::TitleBar;
@@ -11,8 +12,8 @@ use gpui_kit::{
 };
 use prism_ai::OpenAiAssistant;
 use prism_core::{
-    AiAssistant, InMemoryProfileStore, JsonProfileStore, KeyringSecretStore, ProfileService,
-    ProfileStore, ProviderRegistry, SecretStore,
+    AiAssistant, Environment, InMemoryProfileStore, JsonProfileStore, KeyringSecretStore,
+    ProfileService, ProfileStore, ProviderRegistry, SecretStore,
 };
 use prism_terminal::{PtyBackend, SystemExternalLauncher, TerminalBackend};
 use prism_ui::icons::PrismIcons;
@@ -28,7 +29,7 @@ mod icon_assets;
 #[cfg(windows)]
 mod win_icon;
 
-fn init_tracing() {
+fn init_tracing(stderr_only: bool) {
     let filter = EnvFilter::from_default_env()
         .add_directive(
             "tokio_postgres=info"
@@ -40,7 +41,85 @@ fn init_tracing() {
                 .parse()
                 .expect("valid tracing directive"),
         );
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    if stderr_only {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+}
+
+fn register_providers(demo: bool) -> ProviderRegistry {
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(prism_provider_postgres::PostgresProviderFactory));
+    providers.register(Arc::new(prism_provider_mssql::MssqlProviderFactory));
+    providers.register(Arc::new(prism_provider_kubernetes::KubeProviderFactory));
+    providers.register(Arc::new(prism_provider_redis::RedisProviderFactory));
+    providers.register(Arc::new(prism_provider_rabbitmq::RabbitMqProviderFactory));
+    providers.register(Arc::new(prism_provider_minio::MinioProviderFactory));
+    providers.register(Arc::new(prism_provider_jenkins::JenkinsProviderFactory));
+    providers.register(Arc::new(prism_provider_mongodb::MongoDbFactory));
+    providers.register(Arc::new(prism_provider_sqlite::SqliteProviderFactory));
+    providers.register(Arc::new(prism_provider_mysql::MySqlProviderFactory));
+    if demo {
+        // Registered last so the in-process factories replace the real ones for the demo run.
+        providers.register(Arc::new(demo::DemoPostgresFactory::default()));
+        providers.register(Arc::new(demo::DemoKubeFactory));
+        providers.register(Arc::new(demo::DemoRedisFactory));
+        providers.register(Arc::new(demo::DemoRabbitMqFactory));
+        providers.register(Arc::new(demo::DemoMinioFactory));
+        providers.register(Arc::new(demo::DemoJenkinsFactory));
+        providers.register(Arc::new(demo::DemoMongoDbFactory));
+    }
+    providers
+}
+
+fn run_mcp_stdio_mode(args: &[String]) {
+    let mut session_file: Option<PathBuf> = None;
+    let mut env = Environment::Dev;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--session-file" => {
+                if let Some(path) = iter.next() {
+                    session_file = Some(PathBuf::from(path));
+                }
+            }
+            "--env" => {
+                if let Some(raw) = iter.next() {
+                    env = match raw.trim().to_ascii_lowercase().as_str() {
+                        "prod" | "production" => Environment::Prod,
+                        "test" | "staging" | "qa" => Environment::Test,
+                        _ => Environment::Dev,
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let runtime = match TokioRuntime::new() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("prism --mcp-stdio could not start Tokio runtime: {err}");
+            std::process::exit(1);
+        }
+    };
+    let providers = Arc::new(register_providers(false));
+    let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::default());
+    let result = runtime.handle().block_on(prism_ai::mcp::run_stdio(
+        session_file.as_deref(),
+        env,
+        providers,
+        secrets,
+    ));
+    runtime.shutdown();
+    if let Err(err) = result {
+        eprintln!("prism --mcp-stdio error: {err}");
+        std::process::exit(1);
+    }
 }
 
 /// Asset source that serves Prism's extra icons on top of the component bundle.
@@ -74,9 +153,16 @@ impl gpui_kit::AssetSource for CompositeAssets {
 }
 
 fn main() {
-    init_tracing();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--mcp-stdio") {
+        init_tracing(true);
+        run_mcp_stdio_mode(&args);
+        return;
+    }
 
-    let demo = std::env::args().skip(1).any(|arg| arg == "--demo")
+    init_tracing(false);
+
+    let demo = args.iter().any(|arg| arg == "--demo")
         || std::env::var("PRISM_DEMO").ok().as_deref() == Some("1");
 
     let runtime = match TokioRuntime::new() {
@@ -112,27 +198,7 @@ fn main() {
 
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::default());
     let profiles = Arc::new(ProfileService::new(store, secrets.clone()));
-    let providers = ProviderRegistry::new();
-    providers.register(Arc::new(prism_provider_postgres::PostgresProviderFactory));
-    providers.register(Arc::new(prism_provider_mssql::MssqlProviderFactory));
-    providers.register(Arc::new(prism_provider_kubernetes::KubeProviderFactory));
-    providers.register(Arc::new(prism_provider_redis::RedisProviderFactory));
-    providers.register(Arc::new(prism_provider_rabbitmq::RabbitMqProviderFactory));
-    providers.register(Arc::new(prism_provider_minio::MinioProviderFactory));
-    providers.register(Arc::new(prism_provider_jenkins::JenkinsProviderFactory));
-    providers.register(Arc::new(prism_provider_mongodb::MongoDbFactory));
-    providers.register(Arc::new(prism_provider_sqlite::SqliteProviderFactory));
-    providers.register(Arc::new(prism_provider_mysql::MySqlProviderFactory));
-    if demo {
-        // Registered last so the in-process factories replace the real ones for the demo run.
-        providers.register(Arc::new(demo::DemoPostgresFactory::default()));
-        providers.register(Arc::new(demo::DemoKubeFactory));
-        providers.register(Arc::new(demo::DemoRedisFactory));
-        providers.register(Arc::new(demo::DemoRabbitMqFactory));
-        providers.register(Arc::new(demo::DemoMinioFactory));
-        providers.register(Arc::new(demo::DemoJenkinsFactory));
-        providers.register(Arc::new(demo::DemoMongoDbFactory));
-    }
+    let providers = register_providers(demo);
     let ai: Arc<dyn AiAssistant> = if demo {
         Arc::new(demo::DemoAiAssistant::new())
     } else {
