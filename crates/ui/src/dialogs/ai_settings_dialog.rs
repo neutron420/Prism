@@ -1106,7 +1106,19 @@ impl AiSettingsDialogView {
                         btn
                     }),
                 ))
-                .child(
+                .child({
+                    let env_note = snippet_result
+                        .as_ref()
+                        .ok()
+                        .and_then(|snip| snip.env_var_note.clone())
+                        .or_else(|| {
+                            (!self.mcp_target.supports_env_var_refs()).then(|| {
+                                "Claude Desktop does not expand `${VAR}` placeholders in \
+                                 claude_desktop_config.json; env references are omitted so \
+                                 literal strings are never passed to Prism."
+                                    .to_string()
+                            })
+                        });
                     v_flex()
                         .gap_0p5()
                         .w_full()
@@ -1126,7 +1138,7 @@ impl AiSettingsDialogView {
                                     cx.notify();
                                 })),
                         )
-                        .when(!self.mcp_target.supports_env_var_refs(), |col| {
+                        .when_some(env_note, |col, note| {
                             col.child(
                                 div()
                                     .id("ai-mcp-env-note")
@@ -1134,14 +1146,10 @@ impl AiSettingsDialogView {
                                     .pl(px(22.))
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(
-                                        "Claude Desktop does not expand `${VAR}` placeholders in \
-                                         claude_desktop_config.json; env references are omitted so \
-                                         literal strings are never passed to Prism.",
-                                    ),
+                                    .child(note),
                             )
-                        }),
-                )
+                        })
+                })
                 .when(self.mcp_env == Environment::Prod, |col| {
                     col.child(
                         div()
@@ -1838,6 +1846,7 @@ mod tests {
         vcx.update(|window, cx| window.click("ai-mcp-client-claude-code", cx));
         vcx.update(|window, cx| window.click("ai-mcp-copy", cx));
         render(vcx);
+        assert!(vcx.debug_bounds("ai-mcp-env-note").is_some());
         let copied_claude_code = vcx.update(|_, cx| {
             cx.read_from_clipboard()
                 .and_then(|item| item.text())

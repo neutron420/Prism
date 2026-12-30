@@ -321,12 +321,20 @@ pub fn render_mcp_config_with_env_refs(
             if !validated_vars.is_empty() {
                 for var in &validated_vars {
                     parts.push("--env".to_string());
-                    // Single-quote so shells keep `${VAR}` literal for Claude Code runtime expansion.
+                    // Single-quote so PowerShell/Bash/Zsh keep `${VAR}` literal for Claude Code
+                    // runtime expansion (verified on Claude Code 2.1.219).
                     parts.push(format!("'{var}=${{{var}}}'"));
                 }
                 // Separate variadic `--env` from the positional server name.
                 parts.push("--transport".to_string());
                 parts.push("stdio".to_string());
+                env_var_note = Some(
+                    "Use this single-quoted `--env` command in PowerShell, Bash, or Zsh (Claude \
+                     Code expands `${VAR}` at server startup). On Windows cmd.exe, single quotes \
+                     are not stripped — use double quotes around `VAR=${VAR}` or edit .mcp.json \
+                     directly."
+                        .to_string(),
+                );
             }
             parts.push(server_name);
             parts.push("--".to_string());
@@ -452,6 +460,13 @@ mod tests {
                 r#"claude mcp add --env 'PRISM_MCP_SESSION_TOKEN=${{PRISM_MCP_SESSION_TOKEN}}' --transport stdio prism-dev -- "{MAC_PATH}" --mcp-stdio --env dev"#
             )
         );
+        assert!(
+            with_env
+                .env_var_note
+                .as_deref()
+                .is_some_and(|n| n.contains("PowerShell") && n.contains("cmd.exe"))
+        );
+        assert!(win.env_var_note.is_none());
 
         let linux = render_mcp_config(McpClientTarget::ClaudeDesktop, LINUX_PATH, Environment::Dev)
             .expect("linux json");
