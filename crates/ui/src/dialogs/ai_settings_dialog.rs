@@ -1107,14 +1107,40 @@ impl AiSettingsDialogView {
                     }),
                 ))
                 .child(
-                    Checkbox::new("ai-mcp-session-token-ref")
-                        .checked(self.mcp_include_session_token_ref)
-                        .label("Include PRISM_MCP_SESSION_TOKEN env reference (no secret value)")
-                        .on_change(cx.listener(|this, checked, _, cx| {
-                            this.mcp_include_session_token_ref = *checked;
-                            this.mcp_copy_feedback = None;
-                            cx.notify();
-                        })),
+                    v_flex()
+                        .gap_0p5()
+                        .w_full()
+                        .child(
+                            Checkbox::new("ai-mcp-session-token-ref")
+                                .checked(
+                                    self.mcp_include_session_token_ref
+                                        && self.mcp_target.supports_env_var_refs(),
+                                )
+                                .disabled(!self.mcp_target.supports_env_var_refs())
+                                .label(
+                                    "Include PRISM_MCP_SESSION_TOKEN env reference (no secret value)",
+                                )
+                                .on_change(cx.listener(|this, checked, _, cx| {
+                                    this.mcp_include_session_token_ref = *checked;
+                                    this.mcp_copy_feedback = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .when(!self.mcp_target.supports_env_var_refs(), |col| {
+                            col.child(
+                                div()
+                                    .id("ai-mcp-env-note")
+                                    .debug_selector(|| "ai-mcp-env-note".to_string())
+                                    .pl(px(22.))
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(
+                                        "Claude Desktop does not expand `${VAR}` placeholders in \
+                                         claude_desktop_config.json; env references are omitted so \
+                                         literal strings are never passed to Prism.",
+                                    ),
+                            )
+                        }),
                 )
                 .when(self.mcp_env == Environment::Prod, |col| {
                     col.child(
@@ -1783,6 +1809,43 @@ mod tests {
             .expect("copy feedback set");
         assert!(!is_err);
         assert!(msg.contains("Copied Codex CLI config (Prod)."), "{msg}");
+
+        // Claude Desktop omits env-var placeholders and displays the limitation note.
+        vcx.update(|window, cx| window.click("ai-mcp-client-claude-desktop", cx));
+        render(vcx);
+        assert!(vcx.debug_bounds("ai-mcp-env-note").is_some());
+        vcx.update(|window, cx| window.click("ai-mcp-copy", cx));
+        render(vcx);
+        let copied_claude_desktop = vcx.update(|_, cx| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default()
+        });
+        assert!(!copied_claude_desktop.contains("PRISM_MCP_SESSION_TOKEN"));
+        assert!(!copied_claude_desktop.contains("${"));
+
+        // Cursor uses `${env:VAR}` syntax and Claude Code single-quotes `--env` before `--transport stdio`.
+        vcx.update(|window, cx| window.click("ai-mcp-client-cursor", cx));
+        vcx.update(|window, cx| window.click("ai-mcp-copy", cx));
+        render(vcx);
+        let copied_cursor = vcx.update(|_, cx| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default()
+        });
+        assert!(copied_cursor.contains("${env:PRISM_MCP_SESSION_TOKEN}"));
+
+        vcx.update(|window, cx| window.click("ai-mcp-client-claude-code", cx));
+        vcx.update(|window, cx| window.click("ai-mcp-copy", cx));
+        render(vcx);
+        let copied_claude_code = vcx.update(|_, cx| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default()
+        });
+        assert!(copied_claude_code.contains(
+            "--env 'PRISM_MCP_SESSION_TOKEN=${PRISM_MCP_SESSION_TOKEN}' --transport stdio"
+        ));
 
         // Invalid executable path reports inline error instead of copying.
         vcx.update(|_, cx| {

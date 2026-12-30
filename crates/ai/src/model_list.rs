@@ -162,16 +162,31 @@ fn is_ollama_endpoint(endpoint_url: &str) -> bool {
         || lower.contains("://[::1]:11434")
 }
 
+fn is_gemini_openai_compat(endpoint_url: &str) -> bool {
+    let lower = endpoint_url.to_ascii_lowercase();
+    let without_scheme = lower
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&lower);
+    let path = without_scheme
+        .split_once('/')
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    path.split('/').any(|segment| segment == "openai")
+}
+
 fn models_url(provider: AiProviderKind, endpoint_url: &str) -> String {
     let base = endpoint_url.trim().trim_end_matches('/');
     if base.ends_with("/models") {
         return base.to_string();
     }
-    if provider == AiProviderKind::Anthropic {
-        let without_scheme = base.split_once("://").map(|(_, rest)| rest).unwrap_or(base);
-        if !without_scheme.contains('/') {
-            return format!("{base}/v1/models");
-        }
+    let without_scheme = base.split_once("://").map(|(_, rest)| rest).unwrap_or(base);
+    if provider == AiProviderKind::Anthropic && !without_scheme.contains('/') {
+        return format!("{base}/v1/models");
+    }
+    if provider == AiProviderKind::Gemini && !without_scheme.contains('/') {
+        return format!("{base}/v1beta/models");
     }
     format!("{base}/models")
 }
@@ -219,6 +234,16 @@ pub(crate) async fn fetch_models_with_client(
                 request = request.header("x-api-key", value);
             }
             request = request.header("anthropic-version", ANTHROPIC_VERSION);
+        }
+        AiProviderKind::Gemini if !is_gemini_openai_compat(clean_url) => {
+            if let Some(key) = api_key {
+                let value = HeaderValue::from_str(key).map_err(|_| {
+                    CoreError::InvalidConfig(
+                        "Gemini API key contains invalid header characters.".to_string(),
+                    )
+                })?;
+                request = request.header("x-goog-api-key", value);
+            }
         }
         AiProviderKind::OpenAiCompatible | AiProviderKind::Gemini => {
             if let Some(key) = api_key {
@@ -700,6 +725,68 @@ mod tests {
                 .contains("anthropic-version: 2023-06-01")
         );
         assert!(matches!(outcome, ModelListOutcome::Models(m) if m.len() == 1));
+
+        // Gemini native REST API (`v1beta/models`) uses `x-goog-api-key`, NOT Bearer auth.
+        let (base, srv) = spawn_mock_server(
+            "200 OK",
+            r#"{"models":[{"name":"models/gemini-3.5-flash-lite"},{"name":"models/text-embedding-004"}]}"#,
+            Duration::ZERO,
+        );
+        let outcome = fetch_models_with_client(
+            AiProviderKind::Gemini,
+            &base,
+            Some("gem-native-key"),
+            &client,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let req = srv.join().unwrap();
+        let req_lower = req.to_ascii_lowercase();
+        assert!(req.contains("GET /v1beta/models"), "{req}");
+        assert!(
+            req_lower.contains("x-goog-api-key: gem-native-key"),
+            "{req}"
+        );
+        assert!(!req_lower.contains("authorization: bearer"), "{req}");
+        assert_eq!(
+            outcome,
+            ModelListOutcome::Models(vec![ModelOption {
+                id: "gemini-3.5-flash-lite".to_string(),
+                display_name: None,
+            }])
+        );
+
+        // Gemini OpenAI-compatibility route (`v1beta/openai/models`) uses Bearer auth per Google docs.
+        let (base, srv) = spawn_mock_server(
+            "200 OK",
+            r#"{"data":[{"id":"models/gemini-3.5-flash"},{"id":"models/imagen-3.0"}]}"#,
+            Duration::ZERO,
+        );
+        let outcome = fetch_models_with_client(
+            AiProviderKind::Gemini,
+            &format!("{base}/v1beta/openai"),
+            Some("gem-openai-key"),
+            &client,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let req = srv.join().unwrap();
+        let req_lower = req.to_ascii_lowercase();
+        assert!(req.contains("GET /v1beta/openai/models"), "{req}");
+        assert!(
+            req_lower.contains("authorization: bearer gem-openai-key"),
+            "{req}"
+        );
+        assert!(!req_lower.contains("x-goog-api-key"), "{req}");
+        assert_eq!(
+            outcome,
+            ModelListOutcome::Models(vec![ModelOption {
+                id: "gemini-3.5-flash".to_string(),
+                display_name: None,
+            }])
+        );
 
         // Ollama /api/tags helper reused
         let (base, srv) = spawn_mock_server(

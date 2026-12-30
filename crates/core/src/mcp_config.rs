@@ -69,6 +69,14 @@ impl McpClientTarget {
             Self::VsCode => ".vscode/mcp.json",
         }
     }
+
+    /// Whether this client expands optional environment-variable references safely in config.
+    ///
+    /// Claude Desktop does not expand `${VAR}` placeholders in `claude_desktop_config.json`, so
+    /// placeholders would be forwarded literally to the child process.
+    pub fn supports_env_var_refs(self) -> bool {
+        !matches!(self, Self::ClaudeDesktop)
+    }
 }
 
 /// Output syntax format for a rendered MCP configuration snippet.
@@ -106,6 +114,8 @@ pub struct McpSnippet {
     pub content: String,
     /// Typical config file path or usage instruction.
     pub file_hint: &'static str,
+    /// Optional note explaining client-specific env-var handling or limitations.
+    pub env_var_note: Option<String>,
 }
 
 /// Validation failure returned when generating an MCP configuration snippet.
@@ -230,15 +240,34 @@ pub fn render_mcp_config_with_env_refs(
     let server_name = format!("prism-{slug}");
     let args = vec!["--mcp-stdio", "--env", slug];
 
+    let mut env_var_note = None;
     let content = match target {
-        McpClientTarget::ClaudeDesktop | McpClientTarget::Cursor => {
+        McpClientTarget::ClaudeDesktop => {
+            if !validated_vars.is_empty() {
+                env_var_note = Some(
+                    "Claude Desktop does not expand `${VAR}` placeholders in \
+                     claude_desktop_config.json, so env references were omitted to avoid passing \
+                     literal placeholders to Prism. Standalone mode uses your OS keyring without \
+                     a session token."
+                        .to_string(),
+                );
+            }
+            let mut server = Map::new();
+            server.insert("command".to_string(), Value::String(exe));
+            server.insert("args".to_string(), json!(args));
+            let mut servers = Map::new();
+            servers.insert(server_name, Value::Object(server));
+            let root = json!({ "mcpServers": servers });
+            serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string())
+        }
+        McpClientTarget::Cursor => {
             let mut server = Map::new();
             server.insert("command".to_string(), Value::String(exe));
             server.insert("args".to_string(), json!(args));
             if !validated_vars.is_empty() {
                 let mut env_map = Map::new();
                 for var in &validated_vars {
-                    env_map.insert(var.clone(), Value::String(format!("${{{var}}}")));
+                    env_map.insert(var.clone(), Value::String(format!("${{env:{var}}}")));
                 }
                 server.insert("env".to_string(), Value::Object(env_map));
             }
@@ -289,9 +318,15 @@ pub fn render_mcp_config_with_env_refs(
         }
         McpClientTarget::ClaudeCode => {
             let mut parts = vec!["claude".to_string(), "mcp".to_string(), "add".to_string()];
-            for var in &validated_vars {
-                parts.push("-e".to_string());
-                parts.push(format!("{var}=${{{var}}}"));
+            if !validated_vars.is_empty() {
+                for var in &validated_vars {
+                    parts.push("--env".to_string());
+                    // Single-quote so shells keep `${VAR}` literal for Claude Code runtime expansion.
+                    parts.push(format!("'{var}=${{{var}}}'"));
+                }
+                // Separate variadic `--env` from the positional server name.
+                parts.push("--transport".to_string());
+                parts.push("stdio".to_string());
             }
             parts.push(server_name);
             parts.push("--".to_string());
@@ -309,6 +344,7 @@ pub fn render_mcp_config_with_env_refs(
         format: target.format(),
         content,
         file_hint: target.config_path_hint(),
+        env_var_note,
     })
 }
 
@@ -344,15 +380,23 @@ mod tests {
             let entry = &parsed[root_key]["prism-dev"];
             assert_eq!(entry["command"].as_str(), Some(WIN_PATH));
             assert_eq!(entry["args"], json!(["--mcp-stdio", "--env", "dev"]));
-            let expected_ref = if target == McpClientTarget::VsCode {
-                "${env:PRISM_MCP_SESSION_TOKEN}"
+            if target == McpClientTarget::ClaudeDesktop {
+                // Claude Desktop does not expand `${VAR}` placeholders; omit `env` and explain why.
+                assert!(entry.get("env").is_none());
+                assert!(!snippet.content.contains("${PRISM_MCP_SESSION_TOKEN}"));
+                assert!(
+                    snippet
+                        .env_var_note
+                        .as_deref()
+                        .is_some_and(|n| n.contains("Claude Desktop does not expand"))
+                );
             } else {
-                "${PRISM_MCP_SESSION_TOKEN}"
-            };
-            assert_eq!(
-                entry["env"][MCP_SESSION_TOKEN_ENV].as_str(),
-                Some(expected_ref)
-            );
+                assert_eq!(
+                    entry["env"][MCP_SESSION_TOKEN_ENV].as_str(),
+                    Some("${env:PRISM_MCP_SESSION_TOKEN}")
+                );
+                assert!(snippet.env_var_note.is_none());
+            }
             if target == McpClientTarget::VsCode {
                 assert_eq!(entry["type"].as_str(), Some("stdio"));
             }
@@ -405,7 +449,7 @@ mod tests {
         assert_eq!(
             with_env.content,
             format!(
-                r#"claude mcp add -e PRISM_MCP_SESSION_TOKEN=${{PRISM_MCP_SESSION_TOKEN}} prism-dev -- "{MAC_PATH}" --mcp-stdio --env dev"#
+                r#"claude mcp add --env 'PRISM_MCP_SESSION_TOKEN=${{PRISM_MCP_SESSION_TOKEN}}' --transport stdio prism-dev -- "{MAC_PATH}" --mcp-stdio --env dev"#
             )
         );
 
