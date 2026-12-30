@@ -4,7 +4,8 @@
 > **Status:** Draft Specification (Ready for Review & Phased Execution)  
 > **Repository:** `https://github.com/neutron420/Prism`  
 > **Author / Maintainer:** Ritesh Kumar Singh (`@neutron420`)  
-> **Baseline Commit / Branch:** `test/ai-copilot-coverage` (`f6410f9`) — 1,666 workspace tests passing, 0 failing  
+> **Baseline Commit / Branch:** `test/ai-copilot-coverage` (`f6410f9`) — 1,666 workspace tests passing, 0 failing *(re-verify live on every run)*  
+> **Companion Execution Prompt:** [EXECUTION_MASTER_PROMPT.md](EXECUTION_MASTER_PROMPT.md) *(branch rules, stop conditions, release gates, and PR templates)*  
 > **Compliance:** Strictly adheres to [AGENTS.md](../AGENTS.md), [SECURITY.md](../SECURITY.md), and [CONTRIBUTING.md](../CONTRIBUTING.md)
 
 ---
