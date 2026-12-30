@@ -15,43 +15,156 @@ use crate::profile::{Environment, SecretKey};
 use crate::provider::{CancellationToken, mpsc};
 use crate::sql_guard::Dialect;
 
-/// Keyring entry used for the default AI provider's API key.
+/// Keyring entry used for the default OpenAI-compatible AI provider's API key.
 pub const AI_API_KEY_SECRET: &str = "ai:default";
 
-/// Returns `true` as the backward-compatible default for opt-out history saving.
+/// Keyring entry used for the native Anthropic API key.
+pub const AI_ANTHROPIC_API_KEY_SECRET: &str = "ai:anthropic";
+
+/// Keyring entry used for the Google Gemini API key.
+pub const AI_GEMINI_API_KEY_SECRET: &str = "ai:gemini";
+
+/// Default upper bound on rows forwarded to an AI model when row values are explicitly allowed.
+pub const DEFAULT_MAX_ROWS_TO_MODEL: usize = 50;
+
+/// Hard safety cap on rows forwarded to an AI model.
+pub const MAX_ROWS_TO_MODEL_CAP: usize = 200;
+
+/// AI backend transport selected in AI settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderKind {
+    /// OpenAI-compatible `/chat/completions` (OpenAI, Azure, Ollama, LM Studio, vLLM, LiteLLM).
+    #[default]
+    OpenAiCompatible,
+    /// Native Anthropic Messages API (`/v1/messages`).
+    Anthropic,
+    /// Google Gemini API via its OpenAI-compatible endpoint.
+    Gemini,
+    /// Official local Claude Code CLI (`claude`). Stores zero credentials in Prism.
+    ClaudeCli,
+    /// Official local OpenAI Codex CLI (`codex`). Stores zero credentials in Prism.
+    CodexCli,
+}
+
+impl AiProviderKind {
+    /// Every supported AI provider kind in UI display order.
+    pub const ALL: [Self; 5] = [
+        Self::OpenAiCompatible,
+        Self::Anthropic,
+        Self::Gemini,
+        Self::ClaudeCli,
+        Self::CodexCli,
+    ];
+
+    /// Human-readable label shown in settings and Copilot headers.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "OpenAI-compatible",
+            Self::Anthropic => "Anthropic",
+            Self::Gemini => "Gemini",
+            Self::ClaudeCli => "Claude Code CLI",
+            Self::CodexCli => "Codex CLI",
+        }
+    }
+
+    /// Whether this backend runs through a locally installed official CLI binary.
+    pub fn is_cli(self) -> bool {
+        matches!(self, Self::ClaudeCli | Self::CodexCli)
+    }
+
+    /// Whether this backend stores/uses an API key in Prism's keyring.
+    pub fn uses_api_key(self) -> bool {
+        !self.is_cli()
+    }
+
+    /// Default API base URL for HTTP providers, or empty string for local CLI bridges.
+    pub fn default_endpoint(self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com/v1",
+            Self::Gemini => "https://generativelanguage.googleapis.com/v1beta/openai",
+            Self::ClaudeCli | Self::CodexCli => "",
+        }
+    }
+
+    /// Suggested default model identifier for this provider.
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "gpt-4o-mini",
+            Self::Anthropic => "claude-sonnet-4-5",
+            Self::Gemini => "gemini-2.5-flash",
+            Self::ClaudeCli => "default",
+            Self::CodexCli => "default",
+        }
+    }
+}
+
+/// Returns `true` as the backward-compatible default for opt-out settings.
 fn default_true() -> bool {
     true
+}
+
+/// Returns the default max-row cap for model probes when row values are explicitly allowed.
+fn default_max_rows_to_model() -> usize {
+    DEFAULT_MAX_ROWS_TO_MODEL
 }
 
 /// Non-secret AI provider settings persisted in `ai_settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiConfig {
-    /// OpenAI-compatible API base URL, for example `https://api.openai.com/v1`.
+    /// Selected provider transport (defaults to OpenAI-compatible for legacy settings files).
+    #[serde(default)]
+    pub provider: AiProviderKind,
+    /// OpenAI-compatible or native API base URL, for example `https://api.openai.com/v1`.
     pub endpoint_url: String,
-    /// Chat model name sent to the endpoint.
+    /// Chat model name sent to the endpoint (or `"default"` for local CLI bridges).
     pub model: String,
+    /// Optional explicit binary path override for [`AiProviderKind::ClaudeCli`] /
+    /// [`AiProviderKind::CodexCli`]. When `None`, Prism auto-detects from `PATH` and standard
+    /// install directories.
+    #[serde(default)]
+    pub cli_path: Option<String>,
     /// Whether AI actions are allowed to issue requests.
     pub enabled: bool,
-    /// Whether the configured endpoint/model supports OpenAI-style tool calling.
+    /// Whether the configured endpoint/model supports tool calling.
     #[serde(default)]
     pub tool_calling: ToolCallingSupport,
     /// When true, row values must never be sent to the AI model (metadata-only mode).
     #[serde(default = "default_true")]
     pub never_send_row_values: bool,
+    /// Maximum rows allowed in a single probe when `never_send_row_values` is `false`.
+    #[serde(default = "default_max_rows_to_model")]
+    pub max_rows_to_model: usize,
+    /// Whether schema/metadata inspection is allowed on `Environment::Prod` connections.
+    /// Row/log/data probes on `Prod` always require explicit per-call approval regardless.
+    #[serde(default = "default_true")]
+    pub allow_prod_metadata: bool,
     /// Whether redacted Copilot conversations are saved locally for later review.
     #[serde(default = "default_true")]
     pub save_history: bool,
 }
 
+impl AiConfig {
+    /// Returns [`Self::max_rows_to_model`] clamped to `1..=MAX_ROWS_TO_MODEL_CAP`.
+    pub fn clamped_max_rows(&self) -> usize {
+        self.max_rows_to_model.clamp(1, MAX_ROWS_TO_MODEL_CAP)
+    }
+}
+
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
+            provider: AiProviderKind::OpenAiCompatible,
             endpoint_url: "https://api.openai.com/v1".to_string(),
             model: "gpt-4o-mini".to_string(),
+            cli_path: None,
             enabled: false,
             tool_calling: ToolCallingSupport::Unknown,
             never_send_row_values: true,
+            max_rows_to_model: DEFAULT_MAX_ROWS_TO_MODEL,
+            allow_prod_metadata: true,
             save_history: true,
         }
     }
@@ -211,22 +324,30 @@ mod tests {
     #[test]
     fn ai_config_default_matches_expected_values() {
         let config = AiConfig::default();
+        assert_eq!(config.provider, AiProviderKind::OpenAiCompatible);
         assert_eq!(config.endpoint_url, "https://api.openai.com/v1");
         assert_eq!(config.model, "gpt-4o-mini");
+        assert_eq!(config.cli_path, None);
         assert!(!config.enabled);
         assert_eq!(config.tool_calling, ToolCallingSupport::Unknown);
         assert!(config.never_send_row_values);
+        assert_eq!(config.max_rows_to_model, DEFAULT_MAX_ROWS_TO_MODEL);
+        assert!(config.allow_prod_metadata);
         assert!(config.save_history);
     }
 
     #[test]
     fn ai_config_serde_roundtrip() {
         let config = AiConfig {
+            provider: AiProviderKind::Anthropic,
             endpoint_url: "http://localhost:11434/v1".to_string(),
             model: "llama3.2".to_string(),
+            cli_path: None,
             enabled: true,
             tool_calling: ToolCallingSupport::Native,
             never_send_row_values: true,
+            max_rows_to_model: 25,
+            allow_prod_metadata: false,
             save_history: false,
         };
         let json = serde_json::to_string(&config).unwrap();
@@ -234,9 +355,51 @@ mod tests {
         assert_eq!(parsed, config);
         assert!(!json.contains("api_key"));
         let value = serde_json::to_value(&config).unwrap();
+        assert_eq!(value["provider"], "anthropic");
         assert_eq!(value["tool_calling"], "native");
         assert_eq!(value["never_send_row_values"], true);
+        assert_eq!(value["max_rows_to_model"], 25);
+        assert_eq!(value["allow_prod_metadata"], false);
         assert_eq!(value["save_history"], false);
+    }
+
+    #[test]
+    fn ai_provider_kind_and_clamped_rows_behave_safely() {
+        assert!(AiProviderKind::ClaudeCli.is_cli());
+        assert!(AiProviderKind::CodexCli.is_cli());
+        assert!(!AiProviderKind::ClaudeCli.uses_api_key());
+        assert!(AiProviderKind::Anthropic.uses_api_key());
+        assert_eq!(
+            SecretKey::for_ai_provider(AiProviderKind::OpenAiCompatible)
+                .unwrap()
+                .as_str(),
+            AI_API_KEY_SECRET
+        );
+        assert_eq!(
+            SecretKey::for_ai_provider(AiProviderKind::Anthropic)
+                .unwrap()
+                .as_str(),
+            AI_ANTHROPIC_API_KEY_SECRET
+        );
+        assert_eq!(
+            SecretKey::for_ai_provider(AiProviderKind::Gemini)
+                .unwrap()
+                .as_str(),
+            AI_GEMINI_API_KEY_SECRET
+        );
+        assert!(SecretKey::for_ai_provider(AiProviderKind::ClaudeCli).is_none());
+        assert!(SecretKey::for_ai_provider(AiProviderKind::CodexCli).is_none());
+
+        let zero = AiConfig {
+            max_rows_to_model: 0,
+            ..AiConfig::default()
+        };
+        assert_eq!(zero.clamped_max_rows(), 1);
+        let huge = AiConfig {
+            max_rows_to_model: 10_000,
+            ..AiConfig::default()
+        };
+        assert_eq!(huge.clamped_max_rows(), MAX_ROWS_TO_MODEL_CAP);
     }
 
     #[test]
@@ -258,11 +421,15 @@ mod tests {
             "enabled": true
         }"#;
         let parsed: AiConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.provider, AiProviderKind::OpenAiCompatible);
+        assert_eq!(parsed.cli_path, None);
         assert_eq!(parsed.endpoint_url, "https://gateway.internal/v1");
         assert_eq!(parsed.model, "custom-model");
         assert!(parsed.enabled);
         assert_eq!(parsed.tool_calling, ToolCallingSupport::Unknown);
         assert!(parsed.never_send_row_values);
+        assert_eq!(parsed.max_rows_to_model, DEFAULT_MAX_ROWS_TO_MODEL);
+        assert!(parsed.allow_prod_metadata);
         assert!(parsed.save_history);
     }
 

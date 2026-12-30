@@ -390,7 +390,8 @@ pub(super) fn render(panel: &CopilotPanel, cx: &mut Context<CopilotPanel>) -> An
                 .find(|profile| selected.contains(&profile.id))
         });
     let configured = panel.ai.is_configured();
-    let host = endpoint_host(&panel.ai.config().endpoint_url);
+    let config = panel.ai.config();
+    let host = endpoint_host(&config.endpoint_url);
     let focus_pill = match panel.focus.as_ref() {
         Some(AgentFocus::Document {
             database,
@@ -444,12 +445,14 @@ pub(super) fn render(panel: &CopilotPanel, cx: &mut Context<CopilotPanel>) -> An
             );
     }
 
-    let endpoint = if configured && !host.is_empty() {
-        format!("Sends to {host}")
-    } else if configured {
-        "AI endpoint not set".to_string()
-    } else {
+    let endpoint = if !configured {
         "AI not configured".to_string()
+    } else if config.provider.is_cli() {
+        format!("Via {} (local sign-in)", config.provider.label())
+    } else if !host.is_empty() {
+        format!("Sends to {host}")
+    } else {
+        "AI endpoint not set".to_string()
     };
 
     let scope_bar = v_flex()
