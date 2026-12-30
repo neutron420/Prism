@@ -84,8 +84,11 @@ pub use provider::{
     RoutineRef, SequenceRef, SqlProvider, TableRef, TabularResult, TriggerOutcome, ensure_writable,
 };
 pub use query_history::{
-    HISTORY_SCHEMA_VERSION, MAX_HISTORY_ENTRIES, MAX_SQL_BYTES, QueryHistoryEntry,
-    QueryHistoryStore, QueryStatus, SavedQuery, now_epoch_ms, sanitize_sql,
+    HISTORY_SCHEMA_VERSION, MAX_FOLDER_CHARS, MAX_HISTORY_ENTRIES, MAX_SAVED_QUERY_NAME_CHARS,
+    MAX_SQL_BYTES, MAX_TAG_CHARS, MAX_TAGS_PER_QUERY, QueryHistoryEntry, QueryHistoryStore,
+    QueryStatus, SavedQuery, SavedQueryFilter, canonicalize_folder_against_existing,
+    collect_folders, collect_tags, filter_saved_queries, normalize_folder, normalize_tags,
+    now_epoch_ms, parse_tags_input, sanitize_sql,
 };
 pub use redact::{is_sensitive_name, redact_secrets};
 pub use resource::{
