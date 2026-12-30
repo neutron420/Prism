@@ -411,9 +411,9 @@ pub(crate) async fn describe(
             "argument `objects` must contain at least one object name".to_string(),
         ));
     }
-    if objects.len() > 5 {
+    if objects.len() > 20 {
         return Err(ToolError::Failed(
-            "sql_describe accepts at most 5 objects per call; make multiple calls instead"
+            "sql_describe accepts at most 20 objects per call; make multiple calls instead"
                 .to_string(),
         ));
     }

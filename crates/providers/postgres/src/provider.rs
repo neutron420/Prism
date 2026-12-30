@@ -473,13 +473,25 @@ impl SqlProvider for PostgresProvider {
 
     async fn describe_object(&self, name: &str) -> CoreResult<ObjectDetails> {
         let quoted = quote_object_name(name)?;
-        let resolved = self
+        let mut resolved = self
             .meta_query(metadata::RESOLVE_OBJECT, &[&quoted])
             .await?;
-        let oid: Option<u32> = match resolved.first() {
+        let mut oid: Option<u32> = match resolved.first() {
             Some(row) => row.try_get::<_, Option<u32>>("oid").map_err(map_pg_error)?,
             None => None,
         };
+        if oid.is_none()
+            && let Some(exact_quoted) = exact_case_quoted_name(name)
+            && exact_quoted != quoted
+        {
+            resolved = self
+                .meta_query(metadata::RESOLVE_OBJECT, &[&exact_quoted])
+                .await?;
+            oid = match resolved.first() {
+                Some(row) => row.try_get::<_, Option<u32>>("oid").map_err(map_pg_error)?,
+                None => None,
+            };
+        }
         let Some(oid) = oid else {
             return Err(CoreError::Query(format!("Object not found: {name}")));
         };
@@ -1140,6 +1152,25 @@ fn quote_object_name(name: &str) -> CoreResult<String> {
         .map(|part| quote_ident(part))
         .collect::<Vec<_>>()
         .join("."))
+}
+
+/// Preserves exact casing for unquoted PascalCase/camelCase names (e.g. Prisma `public.Activity`)
+/// when PostgreSQL's default lowercase folding didn't match an object.
+fn exact_case_quoted_name(name: &str) -> Option<String> {
+    if name.contains('"') || !name.chars().any(|ch| ch.is_ascii_uppercase()) {
+        return None;
+    }
+    let parts: Vec<&str> = name.split('.').map(str::trim).collect();
+    if parts.is_empty() || parts.len() > 2 || parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    Some(
+        parts
+            .into_iter()
+            .map(quote_ident)
+            .collect::<Vec<_>>()
+            .join("."),
+    )
 }
 
 /// Builds the `EXPLAIN` statement sent to PostgreSQL for `sql`.

@@ -1,4 +1,4 @@
-//! Compact tool-call trace with expandable evidence bodies.
+//! GitHub Copilot-inspired compact, collapsible tool-call trace.
 
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
@@ -8,7 +8,7 @@ use gpui_kit::*;
 use super::CopilotPanel;
 use super::model::{ToolStepState, ToolStepView};
 
-/// Renders the tool trace of one assistant turn.
+/// Renders the tool trace of one assistant turn as compact neutral rows (no giant red walls).
 pub(super) fn render(
     turn_ix: usize,
     steps: &[ToolStepView],
@@ -16,20 +16,20 @@ pub(super) fn render(
 ) -> AnyElement {
     let theme = cx.theme().clone();
     let is_dark = theme.is_dark();
-    let card_bg: Hsla = if is_dark {
-        rgba(0xffffff06).into()
+    let row_bg: Hsla = if is_dark {
+        rgba(0xffffff05).into()
     } else {
-        rgba(0x00000004).into()
+        rgba(0x00000003).into()
     };
-    let card_border: Hsla = if is_dark {
-        rgba(0xffffff14).into()
+    let row_border: Hsla = if is_dark {
+        rgba(0xffffff10).into()
     } else {
         theme.border
     };
-    let card_hover: Hsla = if is_dark {
+    let row_hover: Hsla = if is_dark {
         rgba(0xffffff0b).into()
     } else {
-        rgba(0x0000000a).into()
+        rgba(0x00000008).into()
     };
     let success_color: Hsla = if is_dark {
         rgb(0x34d399).into()
@@ -41,16 +41,17 @@ pub(super) fn render(
     } else {
         rgb(0x0284c7).into()
     };
-    let error_color: Hsla = if is_dark {
-        rgb(0xf87171).into()
+    let issue_color: Hsla = if is_dark {
+        rgb(0xfbbf24).into()
     } else {
-        rgb(0xdc2626).into()
+        rgb(0xb45309).into()
     };
     let evidence_bg: Hsla = if is_dark {
         rgba(0xffffff08).into()
     } else {
         rgba(0x00000005).into()
     };
+
     let mut list = v_flex()
         .id(("copilot-tool-trace", turn_ix))
         .debug_selector(|| "copilot-tool-trace".to_string())
@@ -61,58 +62,87 @@ pub(super) fn render(
     for (step_ix, step) in steps.iter().enumerate() {
         let expanded = step.expanded;
         let selector = format!("copilot-tool-step-{turn_ix}-{step_ix}");
+        let chevron = if expanded { "▾" } else { "▸" };
 
         if let ToolStepState::Failed(message) = &step.state {
             let selector_for_debug = selector.clone();
-            let failed = v_flex()
+            let detail_selector = format!("copilot-tool-evidence-{turn_ix}-{step_ix}");
+            let mut failed_row = h_flex()
                 .id(selector)
                 .test_support()
                 .debug_selector(move || selector_for_debug.clone())
                 .w_full()
                 .min_w_0()
-                .gap_1()
-                .px(px(10.))
-                .py(px(6.))
-                .rounded(px(7.))
+                .gap_1p5()
+                .items_center()
+                .px(px(9.))
+                .py(px(4.))
+                .rounded(px(6.))
                 .border_1()
-                .border_color(error_color.opacity(0.35))
-                .bg(error_color.opacity(0.08))
+                .border_color(row_border)
+                .bg(row_bg)
+                .cursor_pointer()
+                .hover(|this| this.bg(row_hover))
+                .on_click(cx.listener(move |panel, _, _, cx| {
+                    panel.toggle_tool_step(turn_ix, step_ix, cx);
+                }))
                 .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_1p5()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_bold()
-                                .line_height(relative(1.))
-                                .text_color(error_color)
-                                .child("✕"),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(theme.foreground)
-                                .child(step.label.clone()),
-                        ),
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.))
+                        .text_color(theme.muted_foreground)
+                        .child(chevron),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .text_size(px(10.))
+                        .font_bold()
+                        .line_height(relative(1.))
+                        .text_color(issue_color)
+                        .child("•"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(step.label.clone()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(evidence_bg)
+                        .text_size(px(10.))
+                        .text_color(issue_color)
+                        .child(if expanded { "hide" } else { "details" }),
+                );
+            failed_row = failed_row.overflow_hidden();
+            list = list.child(failed_row);
+            if expanded {
+                list = list.child(
+                    div()
+                        .id(detail_selector.clone())
+                        .debug_selector(move || detail_selector.clone())
                         .w_full()
                         .min_w_0()
-                        .pl_4()
+                        .overflow_hidden()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(row_border)
+                        .bg(row_bg)
                         .text_xs()
-                        .text_color(error_color)
+                        .text_color(theme.muted_foreground)
                         .child(message.clone()),
                 );
-            list = list.child(failed);
+            }
             continue;
         }
 
@@ -127,18 +157,15 @@ pub(super) fn render(
             .min_w_0()
             .gap_1p5()
             .items_center()
-            .px(px(10.))
-            .py(px(6.))
-            .rounded(px(7.))
+            .px(px(9.))
+            .py(px(4.))
+            .rounded(px(6.))
             .border_1()
-            .border_color(card_border)
-            .bg(card_bg)
+            .border_color(row_border)
+            .bg(row_bg)
             .when(
                 matches!(step.state, ToolStepState::Finished { .. }),
-                |this| {
-                    this.cursor_pointer()
-                        .hover(|this| this.bg(card_hover).border_color(card_border))
-                },
+                |this| this.cursor_pointer().hover(|this| this.bg(row_hover)),
             )
             .on_click(cx.listener(move |panel, _, _, cx| {
                 panel.toggle_tool_step(turn_ix, step_ix, cx);
@@ -154,7 +181,6 @@ pub(super) fn render(
                             .min_w_0()
                             .truncate()
                             .text_xs()
-                            .font_medium()
                             .text_color(theme.foreground)
                             .child(step.label.clone()),
                     )
@@ -175,7 +201,14 @@ pub(super) fn render(
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_xs()
+                            .text_size(px(10.))
+                            .text_color(theme.muted_foreground)
+                            .child(chevron),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.))
                             .font_bold()
                             .line_height(relative(1.))
                             .text_color(success_color)
@@ -187,7 +220,6 @@ pub(super) fn render(
                             .flex_1()
                             .truncate()
                             .text_xs()
-                            .font_medium()
                             .text_color(theme.foreground)
                             .child(step.label.clone()),
                     )
@@ -206,7 +238,7 @@ pub(super) fn render(
                             .py(px(1.))
                             .rounded(px(4.))
                             .border_1()
-                            .border_color(card_border)
+                            .border_color(row_border)
                             .bg(evidence_bg)
                             .font_family(theme.mono_font_family.clone())
                             .text_size(px(10.))
@@ -231,10 +263,10 @@ pub(super) fn render(
                     .gap_1()
                     .px(px(10.))
                     .py(px(6.))
-                    .rounded(px(7.))
+                    .rounded(px(6.))
                     .border_1()
-                    .border_color(card_border)
-                    .bg(card_bg)
+                    .border_color(row_border)
+                    .bg(row_bg)
                     .child(
                         h_flex()
                             .w_full()

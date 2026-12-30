@@ -312,7 +312,7 @@ pub(crate) fn definitions(scope: &AgentScope) -> Vec<Value> {
                 "type": "function",
                 "function": {
                     "name": "sql_describe",
-                    "description": "Describe up to 5 tables/views: columns, types, nullability, defaults, primary keys, indexes, foreign keys and row estimate.",
+                    "description": "Describe up to 20 tables/views: columns, types, nullability, defaults, primary keys, indexes, foreign keys and row estimate.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -320,8 +320,8 @@ pub(crate) fn definitions(scope: &AgentScope) -> Vec<Value> {
                             "objects": {
                                 "type": "array",
                                 "items": { "type": "string" },
-                                "maxItems": 5,
-                                "description": "Object names such as public.players or dbo.Players."
+                                "maxItems": 20,
+                                "description": "Object names such as public.players, public.Activity or dbo.Players."
                             },
                             "database": database_property
                         },
