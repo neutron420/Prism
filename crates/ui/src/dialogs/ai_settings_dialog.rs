@@ -19,20 +19,86 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use prism_core::{AiAssistant, AiConfig, CancellationToken, ToolCallingSupport};
+use prism_core::{AiAssistant, AiConfig, AiProviderKind, CancellationToken, ToolCallingSupport};
 
 use crate::runtime;
 use crate::state::AppServices;
 
+/// One quick-select preset shown in the AI settings dialog.
+#[derive(Clone, Copy)]
+struct ProviderPreset {
+    id: &'static str,
+    label: &'static str,
+    provider: AiProviderKind,
+    endpoint_url: &'static str,
+    model: &'static str,
+}
+
+const PROVIDER_PRESETS: [ProviderPreset; 7] = [
+    ProviderPreset {
+        id: "preset-openai",
+        label: "OpenAI",
+        provider: AiProviderKind::OpenAiCompatible,
+        endpoint_url: "https://api.openai.com/v1",
+        model: "gpt-4o-mini",
+    },
+    ProviderPreset {
+        id: "preset-anthropic",
+        label: "Anthropic",
+        provider: AiProviderKind::Anthropic,
+        endpoint_url: "https://api.anthropic.com/v1",
+        model: "claude-sonnet-4-5",
+    },
+    ProviderPreset {
+        id: "preset-gemini",
+        label: "Gemini",
+        provider: AiProviderKind::Gemini,
+        endpoint_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        model: "gemini-2.5-flash",
+    },
+    ProviderPreset {
+        id: "preset-ollama",
+        label: "Ollama",
+        provider: AiProviderKind::OpenAiCompatible,
+        endpoint_url: "http://127.0.0.1:11434/v1",
+        model: "llama3.2",
+    },
+    ProviderPreset {
+        id: "preset-lmstudio",
+        label: "LM Studio",
+        provider: AiProviderKind::OpenAiCompatible,
+        endpoint_url: "http://127.0.0.1:1234/v1",
+        model: "local-model",
+    },
+    ProviderPreset {
+        id: "preset-claude-cli",
+        label: "Claude Code CLI",
+        provider: AiProviderKind::ClaudeCli,
+        endpoint_url: "",
+        model: "default",
+    },
+    ProviderPreset {
+        id: "preset-codex-cli",
+        label: "Codex CLI",
+        provider: AiProviderKind::CodexCli,
+        endpoint_url: "",
+        model: "default",
+    },
+];
+
 /// Pure form state of the AI settings dialog.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AiSettingsForm {
+    /// Selected provider transport.
+    pub provider: AiProviderKind,
     /// Whether AI actions are enabled.
     pub enabled: bool,
-    /// OpenAI-compatible endpoint base URL.
+    /// OpenAI-compatible or native API base URL.
     pub endpoint_url: String,
     /// Model name sent to the endpoint.
     pub model: String,
+    /// Optional binary path override for local CLI bridges.
+    pub cli_path: String,
     /// New API key typed by the user. Blank keeps the existing keyring secret.
     pub api_key: String,
     /// When true, row values must never be sent to the AI model.
@@ -44,9 +110,11 @@ pub struct AiSettingsForm {
 impl std::fmt::Debug for AiSettingsForm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AiSettingsForm")
+            .field("provider", &self.provider)
             .field("enabled", &self.enabled)
             .field("endpoint_url", &self.endpoint_url)
             .field("model", &self.model)
+            .field("cli_path", &self.cli_path)
             .field("never_send_row_values", &self.never_send_row_values)
             .field("save_history", &self.save_history)
             .field("api_key", &"<redacted>")
@@ -58,9 +126,11 @@ impl AiSettingsForm {
     /// Builds a form pre-filled from the persisted config, with an empty API key field.
     pub fn from_config(config: &AiConfig) -> Self {
         Self {
+            provider: config.provider,
             enabled: config.enabled,
             endpoint_url: config.endpoint_url.clone(),
             model: config.model.clone(),
+            cli_path: config.cli_path.clone().unwrap_or_default(),
             api_key: String::new(),
             never_send_row_values: config.never_send_row_values,
             save_history: config.save_history,
@@ -71,6 +141,26 @@ impl AiSettingsForm {
     ///
     /// A blank API key becomes `None`, so [`AiAssistant::update_config`] keeps the stored secret.
     pub fn build(&self) -> Result<(AiConfig, Option<String>), String> {
+        let cli_path = {
+            let trimmed = self.cli_path.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        if self.provider.is_cli() {
+            return Ok((
+                AiConfig {
+                    provider: self.provider,
+                    endpoint_url: String::new(),
+                    model: self.provider.default_model().to_string(),
+                    cli_path,
+                    enabled: self.enabled,
+                    never_send_row_values: self.never_send_row_values,
+                    save_history: self.save_history,
+                    ..AiConfig::default()
+                },
+                None,
+            ));
+        }
+
         let endpoint_url = self.endpoint_url.trim().trim_end_matches('/').to_string();
         if endpoint_url.is_empty() {
             return Err("Endpoint URL is required.".to_string());
@@ -85,8 +175,10 @@ impl AiSettingsForm {
         let api_key = self.api_key.trim();
         Ok((
             AiConfig {
+                provider: self.provider,
                 endpoint_url,
                 model,
+                cli_path: None,
                 enabled: self.enabled,
                 never_send_row_values: self.never_send_row_values,
                 save_history: self.save_history,
@@ -104,9 +196,10 @@ fn build_saved_config(
     tool_calling: ToolCallingSupport,
 ) -> Result<(AiConfig, Option<String>), String> {
     let (mut config, new_api_key) = form.build()?;
+    let provider_changed = current.provider != config.provider;
     let endpoint_changed = current.endpoint_url.trim().trim_end_matches('/') != config.endpoint_url;
     let model_changed = current.model.trim() != config.model;
-    config.tool_calling = if endpoint_changed || model_changed {
+    config.tool_calling = if provider_changed || endpoint_changed || model_changed {
         ToolCallingSupport::Unknown
     } else {
         tool_calling
@@ -120,6 +213,7 @@ pub struct AiSettingsDialogView {
     form: AiSettingsForm,
     endpoint: Entity<InputState>,
     model: Entity<InputState>,
+    cli_path: Entity<InputState>,
     api_key: Entity<InputState>,
     tool_calling: ToolCallingSupport,
     testing_tool_calling: bool,
@@ -146,6 +240,11 @@ impl AiSettingsDialogView {
                 .placeholder("gpt-4o-mini")
                 .default_value(form.model.clone())
         });
+        let cli_path = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Auto-detect from PATH (optional override)")
+                .default_value(form.cli_path.clone())
+        });
         let api_key = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("API key (leave blank to keep existing)")
@@ -156,6 +255,7 @@ impl AiSettingsDialogView {
             form,
             endpoint,
             model,
+            cli_path,
             api_key,
             tool_calling,
             testing_tool_calling: false,
@@ -167,9 +267,31 @@ impl AiSettingsDialogView {
         }
     }
 
+    fn apply_preset(
+        &mut self,
+        preset: ProviderPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.form.provider = preset.provider;
+        self.form.endpoint_url = preset.endpoint_url.to_string();
+        self.form.model = preset.model.to_string();
+        self.form.enabled = true;
+        self.save_error = None;
+        self.tool_calling_error = None;
+        self.endpoint.update(cx, |state, cx| {
+            state.set_value(preset.endpoint_url, window, cx);
+        });
+        self.model.update(cx, |state, cx| {
+            state.set_value(preset.model, window, cx);
+        });
+        cx.notify();
+    }
+
     fn sync_form(&mut self, cx: &App) {
         self.form.endpoint_url = self.endpoint.read(cx).value().to_string();
         self.form.model = self.model.read(cx).value().to_string();
+        self.form.cli_path = self.cli_path.read(cx).value().to_string();
         self.form.api_key = self.api_key.read(cx).value().to_string();
     }
 
@@ -290,10 +412,38 @@ impl Render for AiSettingsDialogView {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(
-                        "Connect Prism to any OpenAI-compatible endpoint (OpenAI, Azure OpenAI, \
-                         Ollama, vLLM, LiteLLM or a corporate gateway). The API key is stored in \
-                         the system keyring and never written to settings files.",
+                        "Connect Prism to OpenAI, Anthropic, Gemini, local Ollama / LM Studio, \
+                         or your signed-in Claude Code / Codex CLI. API keys live strictly in the \
+                         OS keyring; CLI mode stores zero credentials in Prism.",
                     ),
+            )
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .w_full()
+                    .min_w_0()
+                    .child(section_label("Provider presets", cx))
+                    .child(h_flex().flex_wrap().gap_1p5().w_full().children(
+                        PROVIDER_PRESETS.into_iter().map(|preset| {
+                            let selected = self.form.provider == preset.provider
+                                && (preset.provider.is_cli()
+                                    || self.form.endpoint_url.trim().trim_end_matches('/')
+                                        == preset.endpoint_url);
+                            let mut button = Button::new(preset.id)
+                                .xsmall()
+                                .label(preset.label)
+                                .debug_selector(move || preset.id.to_string())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.apply_preset(preset, window, cx);
+                                }));
+                            if selected {
+                                button = button.primary();
+                            } else {
+                                button = button.outline();
+                            }
+                            button
+                        }),
+                    )),
             )
             .child(
                 Checkbox::new("ai-enabled")
@@ -336,41 +486,63 @@ impl Render for AiSettingsDialogView {
                         cx.notify();
                     })),
             )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .w_full()
-                    .min_w_0()
-                    .child(section_label("Endpoint URL", cx))
-                    .child(Input::new(&self.endpoint).w_full()),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .w_full()
-                    .min_w_0()
-                    .child(section_label("Model", cx))
-                    .child(Input::new(&self.model).w_full()),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .w_full()
-                    .min_w_0()
-                    .child(section_label("API Key", cx))
-                    .child(Input::new(&self.api_key).w_full().mask_toggle())
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                "Leave blank to keep the stored key. Local endpoints such as \
-                                 Ollama or vLLM may not need a key.",
-                            ),
-                    ),
-            )
+            .when(self.form.provider.is_cli(), |this| {
+                this.child(
+                    v_flex()
+                        .gap_1p5()
+                        .w_full()
+                        .min_w_0()
+                        .p_3()
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary.opacity(0.4))
+                        .child(section_label("Local CLI binary (optional override)", cx))
+                        .child(Input::new(&self.cli_path).w_full())
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(
+                            "Uses your existing local sign-in via read-only MCP tools \
+                                     (`prism --mcp-stdio`). Built-in shell/edit/web tools are \
+                                     disabled. Prism never reads or stores CLI tokens.",
+                        )),
+                )
+            })
+            .when(!self.form.provider.is_cli(), |this| {
+                this.child(
+                    v_flex()
+                        .gap_1()
+                        .w_full()
+                        .min_w_0()
+                        .child(section_label("Endpoint URL", cx))
+                        .child(Input::new(&self.endpoint).w_full()),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .w_full()
+                        .min_w_0()
+                        .child(section_label("Model", cx))
+                        .child(Input::new(&self.model).w_full()),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .w_full()
+                        .min_w_0()
+                        .child(section_label("API Key", cx))
+                        .child(Input::new(&self.api_key).w_full().mask_toggle())
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(
+                                    "Leave blank to keep the stored key. Local endpoints such as \
+                                     Ollama or LM Studio do not need a key.",
+                                ),
+                        ),
+                )
+            })
             .child(
                 v_flex()
                     .gap_1()
@@ -502,7 +674,7 @@ mod tests {
     use gpui_kit::component::Root;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
-    use prism_core::{AiAssistant as _, AiConfig, ToolCallingSupport};
+    use prism_core::{AiAssistant as _, AiConfig, AiProviderKind, ToolCallingSupport};
 
     use super::{AiSettingsDialogView, AiSettingsForm, build_saved_config};
     use crate::runtime::TokioRuntime;
@@ -585,9 +757,11 @@ mod tests {
     #[test]
     fn blank_api_key_is_kept_as_none() {
         let form = AiSettingsForm {
+            provider: AiProviderKind::OpenAiCompatible,
             enabled: true,
             endpoint_url: " https://api.openai.com/v1/ ".to_string(),
             model: " gpt-4o-mini ".to_string(),
+            cli_path: String::new(),
             api_key: "   ".to_string(),
             never_send_row_values: false,
             save_history: true,
@@ -602,9 +776,11 @@ mod tests {
     #[test]
     fn api_key_is_trimmed_and_returned_when_typed() {
         let form = AiSettingsForm {
+            provider: AiProviderKind::OpenAiCompatible,
             enabled: false,
             endpoint_url: "https://gateway.internal/v1/".to_string(),
             model: "custom".to_string(),
+            cli_path: String::new(),
             api_key: "  sk-typed  ".to_string(),
             never_send_row_values: false,
             save_history: true,
@@ -617,9 +793,11 @@ mod tests {
     #[test]
     fn debug_output_redacts_the_api_key() {
         let form = AiSettingsForm {
+            provider: AiProviderKind::OpenAiCompatible,
             enabled: true,
             endpoint_url: "https://api.openai.com/v1".to_string(),
             model: "gpt-4o-mini".to_string(),
+            cli_path: String::new(),
             api_key: "sk-super-secret".to_string(),
             never_send_row_values: false,
             save_history: true,
@@ -633,9 +811,11 @@ mod tests {
     #[test]
     fn invalid_endpoint_or_model_is_rejected() {
         let base = AiSettingsForm {
+            provider: AiProviderKind::OpenAiCompatible,
             enabled: true,
             endpoint_url: "https://api.openai.com/v1".to_string(),
             model: "gpt-4o-mini".to_string(),
+            cli_path: String::new(),
             api_key: String::new(),
             never_send_row_values: false,
             save_history: true,
@@ -657,12 +837,14 @@ mod tests {
     #[test]
     fn saving_preserves_tool_calling_when_unchanged_and_resets_when_target_changes() {
         let current = AiConfig {
+            provider: AiProviderKind::OpenAiCompatible,
             endpoint_url: "https://api.openai.com/v1".to_string(),
             model: "gpt-4o-mini".to_string(),
             enabled: true,
             tool_calling: ToolCallingSupport::Native,
             never_send_row_values: true,
             save_history: true,
+            ..AiConfig::default()
         };
         let form = AiSettingsForm::from_config(&current);
         let (saved, _) = build_saved_config(&current, &form, ToolCallingSupport::Native).unwrap();

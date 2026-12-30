@@ -186,6 +186,7 @@ pub(crate) struct HttpChatClient {
     client: reqwest::Client,
     endpoint_url: String,
     model: String,
+    secret_key: SecretKey,
     secrets: Arc<dyn SecretStore>,
 }
 
@@ -194,19 +195,22 @@ impl HttpChatClient {
         client: reqwest::Client,
         endpoint_url: impl Into<String>,
         model: impl Into<String>,
+        secret_key: SecretKey,
         secrets: Arc<dyn SecretStore>,
     ) -> Self {
         Self {
             client,
             endpoint_url: endpoint_url.into(),
             model: model.into(),
+            secret_key,
             secrets,
         }
     }
 
     async fn resolve_api_key(&self) -> CoreResult<Option<String>> {
         let secrets = self.secrets.clone();
-        let key_result = tokio::task::spawn_blocking(move || secrets.get(&SecretKey::for_ai()))
+        let secret_key = self.secret_key.clone();
+        let key_result = tokio::task::spawn_blocking(move || secrets.get(&secret_key))
             .await
             .unwrap_or_else(|err| {
                 Err(CoreError::Internal(format!(

@@ -1454,6 +1454,7 @@ mod tests {
                     tool_calling: ToolCallingSupport::Unknown,
                     never_send_row_values: false,
                     save_history: true,
+                    ..AiConfig::default()
                 }),
                 script: Mutex::new(script),
                 requests: Mutex::new(Vec::new()),

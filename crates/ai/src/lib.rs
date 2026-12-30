@@ -13,20 +13,26 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use directories::ProjectDirs;
 use prism_core::{
-    AgentEvent, AgentOutcome, AgentRequest, AiAssistant, AiConfig, CoreError, CoreResult, Dialect,
-    Environment, LogAnalysisRequest, LogAnalysisResponse, SavedCopilotConversation, SqlAssistMode,
-    SqlAssistRequest, SqlAssistResponse, ToolCallingSupport,
+    AgentEvent, AgentOutcome, AgentRequest, AiAssistant, AiConfig, AiProviderKind, CoreError,
+    CoreResult, Dialect, Environment, LogAnalysisRequest, LogAnalysisResponse,
+    MAX_ROWS_TO_MODEL_CAP, SavedCopilotConversation, SecretKey, SqlAssistMode, SqlAssistRequest,
+    SqlAssistResponse, ToolCallingSupport,
 };
 use prism_provider_http::reqwest;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::client::{ChatMessage, ChatTransport, HttpChatClient, build_ai_client};
+use crate::anthropic::AnthropicChatClient;
+use crate::client::{
+    ChatMessage, ChatResponse, ChatTransport, DeltaCallback, HttpChatClient, build_ai_client,
+};
 
 mod agent;
+mod anthropic;
 mod client;
 mod history;
 mod investigate;
+pub mod local_detect;
 mod policy;
 mod redact;
 mod render;
@@ -47,6 +53,59 @@ pub struct OpenAiAssistant {
     secrets: Arc<dyn prism_core::SecretStore>,
     client: reqwest::Client,
     history: Arc<CopilotHistoryStore>,
+}
+
+enum ConfiguredTransport {
+    OpenAiCompat(HttpChatClient),
+    Anthropic(AnthropicChatClient),
+}
+
+impl ConfiguredTransport {
+    async fn probe_tool_calling(
+        &self,
+        cancel: CancellationToken,
+    ) -> CoreResult<ToolCallingSupport> {
+        match self {
+            Self::OpenAiCompat(client) => client.probe_tool_calling(cancel).await,
+            Self::Anthropic(client) => client.probe_tool_calling(cancel).await,
+        }
+    }
+}
+
+#[async_trait]
+impl ChatTransport for ConfiguredTransport {
+    async fn complete_text(
+        &self,
+        messages: Vec<serde_json::Value>,
+        cancel: CancellationToken,
+    ) -> CoreResult<String> {
+        match self {
+            Self::OpenAiCompat(client) => client.complete_text(messages, cancel).await,
+            Self::Anthropic(client) => client.complete_text(messages, cancel).await,
+        }
+    }
+
+    async fn complete_chat(
+        &self,
+        messages: Vec<serde_json::Value>,
+        tools: Vec<serde_json::Value>,
+        tool_choice: Option<serde_json::Value>,
+        on_delta: Option<DeltaCallback>,
+        cancel: CancellationToken,
+    ) -> CoreResult<ChatResponse> {
+        match self {
+            Self::OpenAiCompat(client) => {
+                client
+                    .complete_chat(messages, tools, tool_choice, on_delta, cancel)
+                    .await
+            }
+            Self::Anthropic(client) => {
+                client
+                    .complete_chat(messages, tools, tool_choice, on_delta, cancel)
+                    .await
+            }
+        }
+    }
 }
 
 impl OpenAiAssistant {
@@ -144,16 +203,37 @@ impl OpenAiAssistant {
         Ok(())
     }
 
-    fn chat_client(&self, config: &AiConfig) -> HttpChatClient {
-        HttpChatClient::new(
-            self.client.clone(),
-            config.endpoint_url.trim(),
-            config.model.trim(),
-            self.secrets.clone(),
-        )
+    fn chat_client(&self, config: &AiConfig) -> CoreResult<ConfiguredTransport> {
+        match config.provider {
+            AiProviderKind::OpenAiCompatible | AiProviderKind::Gemini => {
+                let secret_key =
+                    SecretKey::for_ai_provider(config.provider).unwrap_or_else(SecretKey::for_ai);
+                Ok(ConfiguredTransport::OpenAiCompat(HttpChatClient::new(
+                    self.client.clone(),
+                    config.endpoint_url.trim(),
+                    config.model.trim(),
+                    secret_key,
+                    self.secrets.clone(),
+                )))
+            }
+            AiProviderKind::Anthropic => {
+                Ok(ConfiguredTransport::Anthropic(AnthropicChatClient::new(
+                    self.client.clone(),
+                    config.endpoint_url.trim(),
+                    config.model.trim(),
+                    self.secrets.clone(),
+                )))
+            }
+            AiProviderKind::ClaudeCli | AiProviderKind::CodexCli => {
+                Err(CoreError::Provider(format!(
+                    "{} bridge is not active on this branch yet; complete Phase C to enable it.",
+                    config.provider.label()
+                )))
+            }
+        }
     }
 
-    fn configured_transport(&self, cancel: &CancellationToken) -> CoreResult<HttpChatClient> {
+    fn configured_transport(&self, cancel: &CancellationToken) -> CoreResult<ConfiguredTransport> {
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
@@ -163,14 +243,16 @@ impl OpenAiAssistant {
                 "AI assistant is disabled. Enable it in AI settings.".to_string(),
             ));
         }
-        let endpoint_url = config.endpoint_url.trim();
-        let model = config.model.trim();
-        if endpoint_url.is_empty() || model.is_empty() {
-            return Err(CoreError::Provider(
-                "AI endpoint URL and model must be configured.".to_string(),
-            ));
+        if !config.provider.is_cli() {
+            let endpoint_url = config.endpoint_url.trim();
+            let model = config.model.trim();
+            if endpoint_url.is_empty() || model.is_empty() {
+                return Err(CoreError::Provider(
+                    "AI endpoint URL and model must be configured.".to_string(),
+                ));
+            }
         }
-        Ok(self.chat_client(&config))
+        self.chat_client(&config)
     }
 
     async fn complete(
@@ -191,7 +273,13 @@ impl OpenAiAssistant {
 impl AiAssistant for OpenAiAssistant {
     fn is_configured(&self) -> bool {
         let config = self.config();
-        config.enabled && !config.endpoint_url.trim().is_empty() && !config.model.trim().is_empty()
+        if !config.enabled {
+            return false;
+        }
+        if config.provider.is_cli() {
+            return true;
+        }
+        !config.endpoint_url.trim().is_empty() && !config.model.trim().is_empty()
     }
 
     fn config(&self) -> AiConfig {
@@ -199,24 +287,43 @@ impl AiAssistant for OpenAiAssistant {
     }
 
     async fn update_config(&self, config: AiConfig, new_api_key: Option<String>) -> CoreResult<()> {
+        let cli_path = config
+            .cli_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(str::to_string);
         let mut normalized = AiConfig {
+            provider: config.provider,
             endpoint_url: config.endpoint_url.trim().trim_end_matches('/').to_string(),
-            model: config.model.trim().to_string(),
+            model: if config.provider.is_cli() && config.model.trim().is_empty() {
+                config.provider.default_model().to_string()
+            } else {
+                config.model.trim().to_string()
+            },
+            cli_path,
             enabled: config.enabled,
             tool_calling: config.tool_calling,
             never_send_row_values: config.never_send_row_values,
+            max_rows_to_model: config.max_rows_to_model.clamp(1, MAX_ROWS_TO_MODEL_CAP),
+            allow_prod_metadata: config.allow_prod_metadata,
             save_history: config.save_history,
         };
         validate_config(&normalized)?;
 
         let mut current = self.lock_config();
-        if current.endpoint_url != normalized.endpoint_url || current.model != normalized.model {
+        if current.provider != normalized.provider
+            || current.endpoint_url != normalized.endpoint_url
+            || current.model != normalized.model
+        {
             normalized.tool_calling = ToolCallingSupport::Unknown;
         }
-        if let Some(new_key) = new_api_key {
+        if let Some(new_key) = new_api_key
+            && let Some(secret_key) = SecretKey::for_ai_provider(normalized.provider)
+        {
             let key = new_key.trim();
             if !key.is_empty() {
-                self.secrets.set(&prism_core::SecretKey::for_ai(), key)?;
+                self.secrets.set(&secret_key, key)?;
             }
         }
         self.write_config_file(&normalized)?;
@@ -318,6 +425,9 @@ where
 }
 
 fn validate_config(config: &AiConfig) -> CoreResult<()> {
+    if config.provider.is_cli() {
+        return Ok(());
+    }
     if config.endpoint_url.is_empty() {
         return Err(CoreError::Provider(
             "endpoint URL must not be empty".to_string(),
@@ -863,6 +973,7 @@ mod tests {
             tool_calling: ToolCallingSupport::Native,
             never_send_row_values: true,
             save_history: true,
+            ..AiConfig::default()
         };
         assistant.update_config(base, None).await.unwrap();
         let saved = assistant.config();
@@ -1141,5 +1252,66 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, "conv-save");
         assert!(dir.path().join(COPILOT_HISTORY_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn provider_api_keys_are_isolated_and_cli_stores_no_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(AI_SETTINGS_FILE);
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let assistant = OpenAiAssistant::with_path(&path, secrets.clone());
+
+        let anthropic = AiConfig {
+            provider: AiProviderKind::Anthropic,
+            endpoint_url: AiProviderKind::Anthropic.default_endpoint().to_string(),
+            model: AiProviderKind::Anthropic.default_model().to_string(),
+            enabled: true,
+            ..AiConfig::default()
+        };
+        assistant
+            .update_config(anthropic, Some("sk-ant-test".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(
+            secrets
+                .get(&SecretKey::for_ai_provider(AiProviderKind::Anthropic).unwrap())
+                .unwrap()
+                .as_deref(),
+            Some("sk-ant-test")
+        );
+        assert_eq!(secrets.get(&SecretKey::for_ai()).unwrap(), None);
+
+        let gemini = AiConfig {
+            provider: AiProviderKind::Gemini,
+            endpoint_url: AiProviderKind::Gemini.default_endpoint().to_string(),
+            model: AiProviderKind::Gemini.default_model().to_string(),
+            enabled: true,
+            ..AiConfig::default()
+        };
+        assistant
+            .update_config(gemini, Some("gem-test".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(
+            secrets
+                .get(&SecretKey::for_ai_provider(AiProviderKind::Gemini).unwrap())
+                .unwrap()
+                .as_deref(),
+            Some("gem-test")
+        );
+
+        let cli = AiConfig {
+            provider: AiProviderKind::ClaudeCli,
+            endpoint_url: String::new(),
+            model: String::new(),
+            enabled: true,
+            ..AiConfig::default()
+        };
+        assistant
+            .update_config(cli, Some("should-never-be-stored".to_string()))
+            .await
+            .unwrap();
+        assert!(assistant.is_configured());
+        assert_eq!(assistant.config().model, "default");
     }
 }

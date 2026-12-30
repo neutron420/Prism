@@ -250,6 +250,21 @@ impl SecretKey {
         Self(crate::ai::AI_API_KEY_SECRET.to_string())
     }
 
+    /// Keyring entry name for the given AI provider kind, or `None` for local CLI bridges
+    /// (which store zero credentials in Prism).
+    pub fn for_ai_provider(kind: crate::ai::AiProviderKind) -> Option<Self> {
+        match kind {
+            crate::ai::AiProviderKind::OpenAiCompatible => Some(Self::for_ai()),
+            crate::ai::AiProviderKind::Anthropic => {
+                Some(Self(crate::ai::AI_ANTHROPIC_API_KEY_SECRET.to_string()))
+            }
+            crate::ai::AiProviderKind::Gemini => {
+                Some(Self(crate::ai::AI_GEMINI_API_KEY_SECRET.to_string()))
+            }
+            crate::ai::AiProviderKind::ClaudeCli | crate::ai::AiProviderKind::CodexCli => None,
+        }
+    }
+
     /// Keyring entry name for a profile's SSH tunnel password.
     pub fn for_ssh_password(id: Uuid) -> Self {
         Self(format!("ssh_password:{id}"))

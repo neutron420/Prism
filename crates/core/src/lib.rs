@@ -36,8 +36,9 @@ pub use agent::{
     ToolCallingSupport,
 };
 pub use ai::{
-    AI_API_KEY_SECRET, AiAssistant, AiConfig, LogAnalysisRequest, LogAnalysisResponse,
-    SqlAssistMode, SqlAssistRequest, SqlAssistResponse,
+    AI_ANTHROPIC_API_KEY_SECRET, AI_API_KEY_SECRET, AI_GEMINI_API_KEY_SECRET, AiAssistant,
+    AiConfig, AiProviderKind, DEFAULT_MAX_ROWS_TO_MODEL, LogAnalysisRequest, LogAnalysisResponse,
+    MAX_ROWS_TO_MODEL_CAP, SqlAssistMode, SqlAssistRequest, SqlAssistResponse,
 };
 pub use diagram::{
     DiagramColumn, DiagramRelation, DiagramSchema, DiagramScope, DiagramTable, MAX_DIAGRAM_TABLES,
