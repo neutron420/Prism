@@ -690,9 +690,12 @@ impl SqlProvider for MssqlProvider {
         self.ensure_open()?;
 
         let deadline = tokio::time::Instant::now() + EDIT_TIMEOUT;
-        let mut client = tokio::time::timeout_at(deadline, conn::connect(&self.shared.config))
-            .await
-            .map_err(|_| CoreError::Timeout)??;
+        let mut client = tokio::time::timeout_at(
+            deadline,
+            conn::connect_with_target(&self.shared.config, self.shared.tcp_addr.as_deref()),
+        )
+        .await
+        .map_err(|_| CoreError::Timeout)??;
 
         let stream = tokio::time::timeout_at(deadline, client.simple_query(EDIT_SETUP_BATCH))
             .await
@@ -2450,6 +2453,88 @@ mod tests {
             .await
             .expect_err("read-only batches must be rejected");
         assert!(matches!(err, CoreError::ReadOnlyViolation(_)));
+    }
+
+    #[tokio::test]
+    async fn apply_edits_dials_tunnel_tcp_addr_instead_of_sni_host() {
+        use prism_core::{CellEdit, EditValue, RowEdit, ValueClass};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let tunnel_addr = listener.local_addr().expect("local addr").to_string();
+        let accepted = tokio::spawn(async move {
+            let result =
+                tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept()).await;
+            result.is_ok_and(|res| res.is_ok())
+        });
+
+        let mut prof = profile(credentials(), false);
+        let port = listener_port(&tunnel_addr);
+        prof.host = "127.0.0.1".to_string();
+        prof.port = Some(port);
+        prof.tls_server_name = Some("nonexistent.invalid".to_string());
+        let (config, tcp_addr) =
+            crate::config::build_connect_target(&prof, &InMemorySecretStore::new())
+                .expect("build target");
+        assert_eq!(config.get_addr(), format!("nonexistent.invalid:{port}"));
+        assert_eq!(tcp_addr.as_deref(), Some(tunnel_addr.as_str()));
+
+        let provider = MssqlProvider::from_parts(prof.id, false, config, tcp_addr, None);
+        let batch = EditBatch {
+            target: Arc::new(EditTarget {
+                dialect: Dialect::TSql,
+                database: None,
+                schema: "dbo".to_string(),
+                table: "users".to_string(),
+                columns: vec![
+                    Some(EditColumn {
+                        name: "id".to_string(),
+                        sql_type: "int".to_string(),
+                        class: ValueClass::Integer,
+                        nullable: false,
+                        editable: Err("primary key".to_string()),
+                        comparable: true,
+                    }),
+                    Some(EditColumn {
+                        name: "name".to_string(),
+                        sql_type: "nvarchar(50)".to_string(),
+                        class: ValueClass::Text,
+                        nullable: true,
+                        editable: Ok(()),
+                        comparable: true,
+                    }),
+                ],
+                key: vec![0],
+            }),
+            rows: vec![RowEdit {
+                key: vec![CellValue::text("1")],
+                cells: vec![CellEdit {
+                    col: 1,
+                    old: CellValue::text("old"),
+                    new: EditValue::Text(Arc::from("new")),
+                }],
+            }],
+            read_only: false,
+        };
+
+        // Connection closes immediately after TCP accept, so TDS fails — proving `apply_edits`
+        // dialed `tcp_addr` instead of the SNI host `nonexistent.invalid`.
+        let err = provider
+            .apply_edits(batch)
+            .await
+            .expect_err("mock loopback closes immediately");
+        assert!(matches!(err, CoreError::Connection(_)), "{err:?}");
+        assert!(
+            accepted.await.expect("accept task"),
+            "apply_edits must connect through the configured tunnel tcp_addr"
+        );
+    }
+
+    fn listener_port(addr: &str) -> u16 {
+        addr.rsplit_once(':')
+            .and_then(|(_, port)| port.parse::<u16>().ok())
+            .expect("port")
     }
 
     #[test]

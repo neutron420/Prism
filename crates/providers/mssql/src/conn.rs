@@ -25,6 +25,16 @@ pub async fn connect(config: &Config) -> CoreResult<MssqlClient> {
 
 /// Opens a TDS connection using an optional override TCP address (for SSH tunnels) while keeping
 /// `config`'s host for `rustls` TLS SNI and certificate hostname verification.
+///
+/// # Routing Redirects Over SSH Tunnels
+///
+/// If SQL Server responds with a `Routing` token (for example on Azure SQL or Availability Group
+/// listeners) on the first attempt, `current_tcp_addr` is cleared so Prism never reuses a stale
+/// tunnel address, and `current.host`/`current.port` are updated to the routed target so TLS
+/// hostname verification checks the server-supplied host. The retried connection dials the routed
+/// `host:port` **directly** and therefore leaves the SSH tunnel (`prism-provider-mssql` has no
+/// handle to `prism-tunnel`). On bastion-only private networks where the routed address is not
+/// directly reachable, the redirected retry will fail.
 pub async fn connect_with_target(
     config: &Config,
     tcp_addr: Option<&str>,
@@ -45,10 +55,19 @@ pub async fn connect_with_target(
         match result {
             Ok(client) => return Ok(client),
             Err(TiberiusError::Routing { host, port }) if attempt == 0 => {
-                tracing::info!(%host, port, "SQL Server redirected the connection");
+                let was_tunneled = current_tcp_addr.take().is_some();
+                if was_tunneled {
+                    tracing::warn!(
+                        %host,
+                        port,
+                        "SQL Server redirected a tunneled connection; cleared the stale SSH \
+                         tunnel address and retrying directly to the routed host:port"
+                    );
+                } else {
+                    tracing::info!(%host, port, "SQL Server redirected the connection");
+                }
                 current.host(host);
                 current.port(port);
-                current_tcp_addr = None;
                 // `Config` has no public way to clear `instance_name`; connect directly to the
                 // routed address instead of asking the SQL Browser again.
                 direct = true;

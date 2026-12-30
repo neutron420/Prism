@@ -1235,17 +1235,8 @@ impl ConnectionDialogView {
             self.form.ssh_tunnel_secret(),
         );
         let task = runtime::spawn_io(cx, async move {
-            struct TunnelCloseGuard(Option<Arc<prism_tunnel::SshTunnel>>);
-            impl Drop for TunnelCloseGuard {
-                fn drop(&mut self) {
-                    if let Some(tunnel) = self.0.take() {
-                        tunnel.close();
-                    }
-                }
-            }
-
             let connect_result = tokio::time::timeout(
-                Duration::from_secs(30),
+                TEST_CONNECT_TIMEOUT,
                 crate::connections::connect_with_optional_tunnel(providers, profile, secrets),
             )
             .await;
@@ -1263,13 +1254,17 @@ impl ConnectionDialogView {
                 }
                 Ok(Ok(pair)) => pair,
             };
-            let _tunnel_guard = TunnelCloseGuard(tunnel);
-            let result = tokio::time::timeout(Duration::from_secs(30), provider.test_connection())
-                .await
-                .map_err(|_| prism_core::CoreError::Timeout)
-                .and_then(|res| res);
-            let _ = provider.disconnect().await;
-            result
+            run_provider_test_with_guard(
+                provider,
+                TEST_QUERY_TIMEOUT,
+                TEST_DISCONNECT_TIMEOUT,
+                move || {
+                    if let Some(tunnel) = tunnel {
+                        tunnel.close();
+                    }
+                },
+            )
+            .await
         });
 
         self.test_state = TestState::Testing;
@@ -2137,6 +2132,39 @@ impl Render for ConnectionDialogView {
             .when_some(ssh_card, |this, card| this.child(card))
             .child(auth_card)
     }
+}
+
+const TEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const TEST_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+const TEST_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Runs `provider.test_connection()` followed by a bounded `provider.disconnect()`, invoking
+/// `close_tunnel` on every success, error, timeout, or drop/cancellation path.
+async fn run_provider_test_with_guard<F>(
+    provider: Arc<dyn prism_core::ConnectionProvider>,
+    test_timeout: Duration,
+    disconnect_timeout: Duration,
+    close_tunnel: F,
+) -> prism_core::CoreResult<()>
+where
+    F: FnOnce() + Send,
+{
+    struct CloseGuard<G: FnOnce() + Send>(Option<G>);
+    impl<G: FnOnce() + Send> Drop for CloseGuard<G> {
+        fn drop(&mut self) {
+            if let Some(close) = self.0.take() {
+                close();
+            }
+        }
+    }
+
+    let _guard = CloseGuard(Some(close_tunnel));
+    let result = tokio::time::timeout(test_timeout, provider.test_connection())
+        .await
+        .map_err(|_| prism_core::CoreError::Timeout)
+        .and_then(|res| res);
+    let _ = tokio::time::timeout(disconnect_timeout, provider.disconnect()).await;
+    result
 }
 
 /// Layers newly typed DB and SSH secrets onto `base` for a transient Test Connection run.
@@ -3063,5 +3091,111 @@ mod tests {
         assert_eq!(overlaid.get(&ssh_key).unwrap().as_deref(), Some("ssh-temp"));
         assert_eq!(base.get(&db_key).unwrap(), None);
         assert_eq!(base.get(&ssh_key).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn test_connection_guard_bounds_disconnect_and_always_closes_tunnel() {
+        use async_trait::async_trait;
+        use prism_core::{ConnectionProvider, CoreError, CoreResult};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        enum Mode {
+            Ok,
+            FailTest,
+            HangTest,
+            HangDisconnect,
+        }
+
+        struct FakeProvider {
+            id: Uuid,
+            mode: Mode,
+        }
+
+        #[async_trait]
+        impl ConnectionProvider for FakeProvider {
+            fn id(&self) -> Uuid {
+                self.id
+            }
+
+            fn kind(&self) -> ServiceKind {
+                ServiceKind::Postgres
+            }
+
+            fn read_only(&self) -> bool {
+                true
+            }
+
+            async fn test_connection(&self) -> CoreResult<()> {
+                match self.mode {
+                    Mode::Ok | Mode::HangDisconnect => Ok(()),
+                    Mode::FailTest => Err(CoreError::Connection("boom".to_string())),
+                    Mode::HangTest => std::future::pending().await,
+                }
+            }
+
+            async fn disconnect(&self) -> CoreResult<()> {
+                match self.mode {
+                    Mode::HangDisconnect => std::future::pending().await,
+                    _ => Ok(()),
+                }
+            }
+        }
+
+        let cases = [
+            (Mode::Ok, "ok"),
+            (Mode::FailTest, "fail"),
+            (Mode::HangTest, "timeout"),
+            (Mode::HangDisconnect, "hang_disconnect"),
+        ];
+        for (mode, label) in cases {
+            let closed = Arc::new(AtomicBool::new(false));
+            let closed_flag = Arc::clone(&closed);
+            let provider = Arc::new(FakeProvider {
+                id: Uuid::new_v4(),
+                mode,
+            });
+            let result = tokio::time::timeout(
+                Duration::from_millis(500),
+                super::run_provider_test_with_guard(
+                    provider,
+                    Duration::from_millis(40),
+                    Duration::from_millis(40),
+                    move || closed_flag.store(true, Ordering::SeqCst),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("case `{label}` hung past disconnect bound"));
+            assert!(
+                closed.load(Ordering::SeqCst),
+                "case `{label}` must close tunnel"
+            );
+            match label {
+                "ok" | "hang_disconnect" => assert!(result.is_ok(), "{result:?}"),
+                "fail" => assert!(matches!(result, Err(CoreError::Connection(_)))),
+                "timeout" => assert!(matches!(result, Err(CoreError::Timeout))),
+                _ => unreachable!(),
+            }
+        }
+
+        // Dropping/cancelling the test future must also close the tunnel synchronously.
+        let cancelled_closed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled_closed);
+        let provider = Arc::new(FakeProvider {
+            id: Uuid::new_v4(),
+            mode: Mode::HangTest,
+        });
+        {
+            let fut = super::run_provider_test_with_guard(
+                provider,
+                Duration::from_secs(30),
+                Duration::from_secs(5),
+                move || flag.store(true, Ordering::SeqCst),
+            );
+            tokio::pin!(fut);
+            let _ = tokio::time::timeout(Duration::from_millis(20), &mut fut).await;
+        }
+        assert!(cancelled_closed.load(Ordering::SeqCst));
     }
 }
