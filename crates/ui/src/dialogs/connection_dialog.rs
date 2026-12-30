@@ -2860,4 +2860,146 @@ mod tests {
         assert_eq!(profile.host, "[::1]");
         assert_eq!(secret.as_deref(), Some("p"));
     }
+
+    #[gpui_kit::test]
+    fn paste_uri_clears_input_keeps_secret_masked_and_surfaces_errors_and_warnings(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        use gpui_kit::AppContext as _;
+        use gpui_kit::component::Root;
+
+        use crate::runtime::TokioRuntime;
+        use crate::state::{AppServices, ProfilesModel};
+        use crate::test_support::TestAiAssistant;
+        use prism_core::{InMemoryProfileStore, InMemorySecretStore, ProfileService};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            let secrets: Arc<dyn prism_core::SecretStore> = Arc::new(InMemorySecretStore::new());
+            let profiles = Arc::new(ProfileService::new(
+                Arc::new(InMemoryProfileStore::new()),
+                secrets.clone(),
+            ));
+            cx.set_global(TokioRuntime::new().expect("test I/O runtime"));
+            cx.set_global(AppServices {
+                profiles,
+                secrets,
+                providers: Arc::new(prism_core::ProviderRegistry::new()),
+                ai: Arc::new(TestAiAssistant::new()),
+                startup_warning: None,
+            });
+        });
+
+        let captured: Rc<RefCell<Option<gpui_kit::Entity<super::ConnectionDialogView>>>> =
+            Rc::default();
+        let capture = captured.clone();
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let profiles = cx.new(|_| ProfilesModel::default());
+            let dialog = cx.new(|cx| {
+                super::ConnectionDialogView::new(
+                    None,
+                    Some(ServiceKind::Postgres),
+                    profiles,
+                    window,
+                    cx,
+                )
+            });
+            *capture.borrow_mut() = Some(dialog.clone());
+            Root::new(dialog, window, cx)
+        });
+        let dialog = captured.borrow_mut().take().expect("dialog view");
+
+        // Masked by default before filling.
+        vcx.update(|_, cx| {
+            let view = dialog.read(cx);
+            assert!(view.inputs.uri_input.read(cx).presentation().is_masked());
+            assert!(view.inputs.secret.read(cx).presentation().is_masked());
+            assert!(!view.inputs.host.read(cx).presentation().is_masked());
+        });
+
+        // Valid Postgres/Prod URI fills fields, clears URI box, and keeps masking active.
+        vcx.update(|window, cx| {
+            dialog.update(cx, |view, cx| {
+                view.inputs.uri_input.update(cx, |input, cx| {
+                    input.set_value(
+                        "postgresql://admin:s3cr3t%23pw@db.prod.example.com:6432/orders?sslmode=verify-full",
+                        window,
+                        cx,
+                    );
+                });
+                view.apply_pasted_uri(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let view = dialog.read(cx);
+            assert_eq!(view.inputs.uri_input.read(cx).value().as_str(), "");
+            assert!(view.inputs.uri_input.read(cx).presentation().is_masked());
+            assert!(view.inputs.secret.read(cx).presentation().is_masked());
+            assert_eq!(
+                view.inputs.host.read(cx).value().as_str(),
+                "db.prod.example.com"
+            );
+            assert_eq!(view.inputs.port.read(cx).value().as_str(), "6432");
+            assert_eq!(view.inputs.database.read(cx).value().as_str(), "orders");
+            assert_eq!(view.inputs.username.read(cx).value().as_str(), "admin");
+            assert_eq!(view.inputs.secret.read(cx).value().as_str(), "s3cr3t#pw");
+            assert_eq!(view.form.environment, Environment::Prod);
+            assert!(view.form.read_only);
+            assert_eq!(view.form.tls, TlsMode::VerifyFull);
+            assert_eq!(view.uri_error, None);
+        });
+
+        // Malformed URI with raw `#` in password surfaces an error without leaking credentials.
+        vcx.update(|window, cx| {
+            dialog.update(cx, |view, cx| {
+                view.inputs.uri_input.update(cx, |input, cx| {
+                    input.set_value(
+                        "postgresql://admin:rawSecret#1@db.example/orders",
+                        window,
+                        cx,
+                    );
+                });
+                view.apply_pasted_uri(window, cx);
+            });
+        });
+        vcx.update(|_, cx| {
+            let view = dialog.read(cx);
+            let error = view.uri_error.as_deref().expect("uri error expected");
+            assert!(error.contains('#'), "{error}");
+            assert!(!error.contains("rawSecret"), "{error}");
+            assert!(!error.contains("admin"), "{error}");
+            assert!(view.uri_notices.is_empty());
+        });
+
+        // Insecure rediss:// query maps to Require with a clear warning and clears the URI box.
+        vcx.update(|window, cx| {
+            dialog.update(cx, |view, cx| {
+                view.inputs.uri_input.update(cx, |input, cx| {
+                    input.set_value(
+                        "rediss://default:tok@cache.example:6380/0?insecure=true",
+                        window,
+                        cx,
+                    );
+                });
+                view.apply_pasted_uri(window, cx);
+            });
+        });
+        vcx.update(|_, cx| {
+            let view = dialog.read(cx);
+            assert_eq!(view.inputs.uri_input.read(cx).value().as_str(), "");
+            assert!(view.inputs.secret.read(cx).presentation().is_masked());
+            assert_eq!(view.form.kind, ServiceKind::Redis);
+            assert_eq!(view.form.tls, TlsMode::Require);
+            assert_eq!(view.uri_error, None);
+            assert!(view.uri_notices.iter().any(|n| n.contains("Require")
+                && n.contains("hostname verification")
+                && n.contains("Verify Full")));
+        });
+    }
 }

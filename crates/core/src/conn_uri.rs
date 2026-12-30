@@ -97,6 +97,12 @@ pub enum UriParseError {
          (for example `@` as `%40`)."
     )]
     UnescapedAtInPath,
+    /// Raw `#` appeared in the authority (or SQLite file path) where it would truncate a password or path.
+    #[error(
+        "Connection URI contains an unescaped `#`; percent-encode special characters in \
+         usernames, passwords, and file paths (for example `#` as `%23`)."
+    )]
+    UnescapedHash,
     /// Port was empty, non-numeric, `0`, or above `65535`.
     #[error("Connection URI has an invalid port (expected 1..=65535).")]
     InvalidPort,
@@ -178,15 +184,25 @@ struct ParsedParts {
     query: Vec<(String, String)>,
 }
 
+fn has_unescaped_hash_in_authority(rest: &str) -> bool {
+    let before_slash_or_query = rest
+        .find(['/', '?'])
+        .map(|idx| &rest[..idx])
+        .unwrap_or(rest);
+    before_slash_or_query.contains('#')
+}
+
 fn split_standard_uri(rest: &str) -> Result<ParsedParts, UriParseError> {
-    let (before_fragment, _) = rest.split_once('#').unwrap_or((rest, ""));
-    let (before_query, raw_query) = before_fragment
-        .split_once('?')
-        .unwrap_or((before_fragment, ""));
-    let (authority, path) = match before_query.find('/') {
+    if has_unescaped_hash_in_authority(rest) {
+        return Err(UriParseError::UnescapedHash);
+    }
+    let (before_query, raw_query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (authority, raw_path) = match before_query.find('/') {
         Some(idx) => (&before_query[..idx], &before_query[idx + 1..]),
         None => (before_query, ""),
     };
+    let (path, _) = raw_path.split_once('#').unwrap_or((raw_path, ""));
+    let (raw_query, _) = raw_query.split_once('#').unwrap_or((raw_query, ""));
     if authority.is_empty() {
         return Err(UriParseError::MissingHost);
     }
@@ -338,21 +354,46 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+fn split_label_tokens<'a>(slice: &[&'a str]) -> Vec<&'a str> {
+    slice
+        .iter()
+        .flat_map(|label| label.split(['-', '_', ':']))
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
 fn suggest_environment(host: &str) -> Option<Environment> {
     let lower = host.to_ascii_lowercase();
-    let tokens: Vec<&str> = lower
-        .split(['.', '-', '_', ':'])
-        .filter(|t| !t.is_empty())
-        .collect();
-    if tokens
+    let trimmed = lower.trim_matches(['[', ']']);
+    let labels: Vec<&str> = trimmed.split('.').filter(|l| !l.is_empty()).collect();
+
+    let all_tokens = split_label_tokens(&labels);
+    if all_tokens
         .iter()
         .any(|t| matches!(*t, "prod" | "production" | "prd"))
     {
         return Some(Environment::Prod);
     }
-    if tokens
+
+    let non_tld_labels = if labels.len() >= 2 {
+        &labels[..labels.len() - 1]
+    } else {
+        &labels[..]
+    };
+    let non_tld_tokens = split_label_tokens(non_tld_labels);
+    if non_tld_tokens
         .iter()
-        .any(|t| matches!(*t, "staging" | "stage" | "qa" | "uat" | "test"))
+        .any(|t| matches!(*t, "staging" | "stage"))
+    {
+        return Some(Environment::Test);
+    }
+
+    // Require at least one subdomain level (`db.qa.example.com`, `db.test.internal`) so
+    // registrable names like `test.com` or `.test` TLDs are not misclassified.
+    if labels.len() >= 3
+        && non_tld_tokens
+            .iter()
+            .any(|t| matches!(*t, "qa" | "uat" | "test"))
     {
         return Some(Environment::Test);
     }
@@ -557,7 +598,9 @@ fn parse_redis(rest: &str, secure: bool) -> Result<ParsedConnectionUri, UriParse
         if insecure {
             tls_mode = TlsMode::Require;
             notices.push(
-                "Certificate validation weakened by URI query; verify TLS mode before saving."
+                "TLS mode set to Require (encrypted without hostname verification) because the \
+                 URI requested insecure TLS; switch to Verify Full to validate the server \
+                 certificate and hostname."
                     .to_string(),
             );
         }
@@ -592,10 +635,34 @@ fn parse_redis(rest: &str, secure: bool) -> Result<ParsedConnectionUri, UriParse
     })
 }
 
+fn sanitize_mongo_error(message: String) -> String {
+    match message.as_str() {
+        "not a MongoDB URI"
+        | "MongoDB URI is missing a host"
+        | "mongodb+srv:// URIs must contain exactly one host"
+        | "mongodb+srv:// URIs must not specify a port"
+        | "MongoDB URI contains an unescaped `@`; percent-encode special characters in usernames and passwords (for example `@` as `%40`)"
+        | "MongoDB URI contains an empty host"
+        | "invalid IPv6 host in MongoDB URI"
+        | "invalid host in MongoDB URI"
+        | "IPv6 hosts in MongoDB URI must be enclosed in brackets"
+        | "MongoDB URI has an empty port"
+        | "MongoDB URI has an invalid port"
+        | "MongoDB URI contains invalid percent-encoded UTF-8" => message,
+        _ => "Invalid MongoDB connection URI.".to_string(),
+    }
+}
+
 fn parse_mongo(uri: &str) -> Result<ParsedConnectionUri, UriParseError> {
-    let (sanitized, user, password) =
-        mongo_uri::split_userinfo(uri).map_err(UriParseError::InvalidMongoUri)?;
-    let parsed_hosts = mongo_uri::hosts(&sanitized).map_err(UriParseError::InvalidMongoUri)?;
+    if let Some((_, rest)) = uri.split_once("://")
+        && has_unescaped_hash_in_authority(rest)
+    {
+        return Err(UriParseError::UnescapedHash);
+    }
+    let (sanitized, user, password) = mongo_uri::split_userinfo(uri)
+        .map_err(|err| UriParseError::InvalidMongoUri(sanitize_mongo_error(err)))?;
+    let parsed_hosts = mongo_uri::hosts(&sanitized)
+        .map_err(|err| UriParseError::InvalidMongoUri(sanitize_mongo_error(err)))?;
     let is_srv = mongo_uri::is_srv_uri(&sanitized);
     let database = mongo_uri::database(&sanitized);
     let auth_source = mongo_uri::query_param(&sanitized, "authSource");
@@ -637,10 +704,14 @@ fn parse_mongo(uri: &str) -> Result<ParsedConnectionUri, UriParseError> {
 }
 
 fn parse_sqlite(rest: &str, had_slashes: bool) -> Result<ParsedConnectionUri, UriParseError> {
-    let (before_fragment, _) = rest.split_once('#').unwrap_or((rest, ""));
-    let (raw_path_section, raw_query) = before_fragment
-        .split_once('?')
-        .unwrap_or((before_fragment, ""));
+    let (before_query, raw_query_and_fragment) = rest.split_once('?').unwrap_or((rest, ""));
+    if before_query.contains('#') {
+        return Err(UriParseError::UnescapedHash);
+    }
+    let raw_path_section = before_query;
+    let (raw_query, _) = raw_query_and_fragment
+        .split_once('#')
+        .unwrap_or((raw_query_and_fragment, ""));
     let query = parse_query_pairs(raw_query)?;
     let read_only_hint = find_param(&query, "mode").is_some_and(|v| v.eq_ignore_ascii_case("ro"));
 
@@ -745,11 +816,65 @@ mod tests {
         assert!(!dbg.contains(secret));
         assert!(!dbg.contains("s3cr3t"));
 
-        // Raw unencoded `#` truncates the fragment per RFC 3986; verify error leaks nothing.
+        // Raw unencoded `#` in authority is explicitly rejected (never silently truncated).
         let raw_hash_err =
             parse_connection_uri("postgresql://app_user:topSecret#1@db.example/app").unwrap_err();
+        assert_eq!(raw_hash_err, UriParseError::UnescapedHash);
         assert!(!raw_hash_err.to_string().contains("topSecret"));
         assert!(!raw_hash_err.to_string().contains("app_user"));
+
+        // Numeric password before `#` must NOT be misparsed as `host=user, port=1234`.
+        let numeric_hash_err =
+            parse_connection_uri("postgresql://app_user:1234#56@db.example/app").unwrap_err();
+        assert_eq!(numeric_hash_err, UriParseError::UnescapedHash);
+        assert!(!numeric_hash_err.to_string().contains("1234"));
+    }
+
+    #[test]
+    fn environment_heuristic_avoids_false_positives_and_prefers_prod() {
+        assert_eq!(suggest_environment("database.company.com"), None);
+        assert_eq!(suggest_environment("aqua.company.com"), None);
+        assert_eq!(suggest_environment("app.test"), None);
+        assert_eq!(suggest_environment("test.com"), None);
+        assert_eq!(
+            suggest_environment("sql.staging.internal"),
+            Some(Environment::Test)
+        );
+        assert_eq!(
+            suggest_environment("db.qa.company.com"),
+            Some(Environment::Test)
+        );
+        assert_eq!(
+            suggest_environment("db.prod-test.example.com"),
+            Some(Environment::Prod)
+        );
+    }
+
+    #[test]
+    fn mongo_errors_are_whitelisted_and_never_leak_secrets() {
+        assert_eq!(
+            sanitize_mongo_error("unexpected leaked secret=hunter2".to_string()),
+            "Invalid MongoDB connection URI."
+        );
+        let err = parse_connection_uri("mongodb://app:s3cr3t#1@cluster.example/db").unwrap_err();
+        assert_eq!(err, UriParseError::UnescapedHash);
+        assert!(!err.to_string().contains("s3cr3t"));
+
+        let srv_err =
+            parse_connection_uri("mongodb+srv://app:s3cr3t@cluster.example:27017/db").unwrap_err();
+        assert!(matches!(srv_err, UriParseError::InvalidMongoUri(_)));
+        assert!(!srv_err.to_string().contains("s3cr3t"));
+    }
+
+    #[test]
+    fn rediss_insecure_query_downgrades_only_to_require_with_clear_warning() {
+        let parsed =
+            parse_connection_uri("rediss://default:tok@cache.example:6380/0?insecure=true")
+                .unwrap();
+        assert_eq!(parsed.tls_mode, TlsMode::Require);
+        assert!(parsed.notices.iter().any(|n| n.contains("Require")
+            && n.contains("hostname verification")
+            && n.contains("Verify Full")));
     }
 
     #[test]
