@@ -53,7 +53,7 @@ This document serves two purposes:
 
 ## 1. Current Prism Feature Inventory & Architecture Baseline
 
-This inventory reflects the exact state of the repository on branch `test/ai-copilot-coverage` (`f6410f9`).
+This inventory is a **historical reference** recorded on branch `test/ai-copilot-coverage` (`f6410f9`). Always re-verify the live branch, commit hash, and test results during Phase 0A.
 
 ### 1.1 Workspace Crate Matrix (17 Crates)
 
@@ -77,7 +77,7 @@ This inventory reflects the exact state of the repository on branch `test/ai-cop
 | 16 | `prism-provider-kubernetes` | `crates/providers/kubernetes` | Kubernetes / Rancher resources (`kube 5.3.0`), kubeconfig & API token auth, live pod logs, embedded/external terminal with isolated `KUBECONFIG` | 53 unit (1 ignored) |
 | 17 | `prism-provider-jenkins` | `crates/providers/jenkins` | Jenkins folders, jobs, build history, trigger (writable only), live build console logs | 42 unit |
 
-**Workspace Total Today:** `1,666 passed`, `0 failed`, `44 ignored` (live/doc tests).
+**Historical Reference Total (`f6410f9`):** `1,666 passed`, `0 failed`, `44 ignored` (live/doc tests). Re-verify live during Phase 0A.
 
 ### 1.2 Core Capability Traits (`crates/core/src/provider.rs`)
 
@@ -554,7 +554,7 @@ args = ["--mcp-stdio", "--env", "dev"]
 
 ---
 
-### 3.5 Everyday SQL & Data Ergonomics (Track 1B)
+### 3.5 Everyday SQL & Data Ergonomics (Phase 1D)
 
 1. **Workspace Tab & Editor Buffer Persistence:** Persist open SQL editor contents (non-empty unsaved tabs capped at 256 KiB each, scrubbed via `redact_secrets` only on export, stored locally mode `0600`) across app restarts in `session.json` sidecar files.
 2. **Saved Queries Folders & Tags:** Extend [query_history.rs](../crates/core/src/query_history.rs) `SavedQuery` with `#[serde(default)] folder: Option<String>` and `tags: Vec<String>`, plus folder filter chips in `history_view.rs` and `Ctrl+K` quick-run entries.
@@ -1411,7 +1411,8 @@ flowchart LR
 
 | Phase | Branch | Deliverables | Breaking Trait Changes? | Est. Effort |
 | --- | --- | --- | --- | ---: |
-| **0 (Stabilization & Cleanup)** | `chore/windows-packaging-and-cleanup` | Inspect Git state, record baseline (`fmt`, `check-tls-deps.sh`, `clippy`, `cargo test --workspace`), remove unused `tempfile` in `prism-terminal`, add `scripts/package-windows.ps1` | None | 0.5 day |
+| **0A (Audit & Baseline)** | *(read-only)* | Inspect Git state, working tree, divergence from `origin/main`, and run baseline quality gates (`fmt`, `check-tls-deps.sh`, `clippy`, `cargo test --workspace`). **No feature code.** | None | 0.25 day |
+| **0B (Packaging & Cleanup)** | `chore/windows-packaging-and-cleanup` | Remove unused `tempfile` warning in `prism-terminal` and add `scripts/package-windows.ps1` (distinct deliverable from 0A) | None | 0.25 day |
 | **1A** | `feat/conn-uri-parser` | `conn_uri.rs` + `ConnectionDialogView` Paste URI auto-fill + `ServicePicker` shortcut | None | 1 day |
 | **1B** | `feat/ai-model-picker-mcp-copy` | `model_list.rs` live `/models` dropdown (independent service/callback) + `mcp_config.rs` 1-click Copy MCP Config + Save & Test UX | None (`AiAssistant` untouched) | 1–2 days |
 | **1C** | `feat/ssh-tls-sni-parity` | `tls_server_name` in MySQL, MSSQL, Redis, MongoDB + tunneled **Test Connection** | None | 1–2 days |
@@ -2141,7 +2142,7 @@ This section is the binding execution contract for human contributors and AI cod
 
 ### 12.3 Phase-by-Phase Execution Checklist & Acceptance Criteria
 
-#### Phase 0 — Repository Stabilization & Baseline Report
+#### Phase 0A — Repository Audit & Baseline Report *(Read-Only)*
 - Inspect current branch, commit hash, working tree cleanliness, divergence from `origin/main`, unique commits, and rebase safety.
 - Preserve uncommitted user changes; do **not** rebase automatically if conflicts or lost work are possible.
 - Fetch `origin/main` only when safe and appropriate.
@@ -2152,8 +2153,12 @@ This section is the binding execution contract for human contributors and AI cod
   cargo clippy --workspace --all-targets -- -D warnings
   cargo test --workspace
   ```
-- Optional cleanup in `chore/windows-packaging-and-cleanup`: remove unused `tempfile` warning in `crates/terminal/Cargo.toml` and add `scripts/package-windows.ps1`.
-- **Gate:** Deliver baseline Repository Health Report and wait for approval before starting Phase 1A.
+- **Gate:** Deliver baseline Repository Health Report and wait for approval before starting Phase 0B or Phase 1A.
+
+#### Phase 0B — Packaging & Maintenance Cleanup (`chore/windows-packaging-and-cleanup`)
+- Distinct deliverable from Phase 0A (passing `fmt` and tests does not mark packaging complete).
+- Remove unused `tempfile` warning in `crates/terminal/Cargo.toml` (only if confirmed unused) and add `scripts/package-windows.ps1` matching `.github/workflows/release.yml`.
+- **Gate:** All §5 checks + icon resource verification pass.
 
 #### Phase 1A — Universal Connection URI Parser (`feat/conn-uri-parser`)
 - Audit existing connection handling and `crates/core/src/mongo_uri.rs`; reuse helpers without breaking existing MongoDB behavior.
@@ -2244,4 +2249,4 @@ Every PR targeting `main` must include:
 9. **PR URL (if created)**
 10. **Remaining tasks & proposed next action**
 
-> **Starting Point:** Begin with **repository inspection and Phase 0 only**. Report the baseline and proposed next action, then proceed one approved phase at a time.
+> **Starting Point:** Begin with **repository inspection and Phase 0A only**. Report the baseline and proposed next action, then proceed one approved phase at a time.
