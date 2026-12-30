@@ -46,6 +46,39 @@ pub fn trust_server_certificate(mode: TlsMode) -> bool {
     matches!(mode, TlsMode::Prefer | TlsMode::Require)
 }
 
+/// Validates an optional TLS SNI server name override used for SSH-tunneled connections.
+fn validate_tls_server_name(raw: Option<&str>) -> CoreResult<Option<String>> {
+    let Some(name) = raw.map(str::trim).filter(|name| !name.is_empty()) else {
+        return Ok(None);
+    };
+    if name.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err(CoreError::InvalidProfile(
+            "invalid TLS server name override".to_string(),
+        ));
+    }
+    Ok(Some(name.to_string()))
+}
+
+/// Builds a `tiberius` configuration plus optional direct TCP tunnel address.
+///
+/// When `profile.tls_server_name` is set (for example when dialing a loopback SSH tunnel at
+/// `127.0.0.1:<port>`), `config.host(...)` holds the original remote hostname so `tiberius`'s
+/// `rustls` verifier validates SNI and the certificate against the real server while the TCP
+/// socket dials `tcp_addr`.
+pub fn build_connect_target(
+    profile: &ConnectionProfile,
+    secrets: &dyn SecretStore,
+) -> CoreResult<(Config, Option<String>)> {
+    let mut config = build_config(profile, secrets)?;
+    let Some(sni) = validate_tls_server_name(profile.tls_server_name.as_deref())? else {
+        return Ok((config, None));
+    };
+
+    let tcp_addr = config.get_addr();
+    config.host(sni);
+    Ok((config, Some(tcp_addr)))
+}
+
 /// Builds a `tiberius` configuration from a profile and its secret store.
 ///
 /// Only MSSQL profiles are accepted. SQL authentication reads the password from `secrets`;
@@ -311,5 +344,26 @@ mod tests {
         let config = build_config(&profile, &InMemorySecretStore::new())
             .expect("config must build without a stored secret");
         assert_eq!(config.get_addr(), "sql.internal:1433");
+    }
+
+    #[test]
+    fn tls_server_name_decouples_sni_host_from_tunnel_tcp_addr() {
+        let mut profile = profile("127.0.0.1");
+        profile.port = Some(51433);
+        profile.tls = TlsMode::VerifyFull;
+        profile.tls_server_name = Some("sql.prod.internal".to_string());
+
+        let (config, tcp_addr) = build_connect_target(&profile, &InMemorySecretStore::new())
+            .expect("tunneled config builds");
+        assert_eq!(tcp_addr.as_deref(), Some("127.0.0.1:51433"));
+        assert_eq!(config.get_addr(), "sql.prod.internal:51433");
+        assert!(!trust_server_certificate(profile.tls));
+
+        let mut invalid = profile;
+        invalid.tls_server_name = Some("bad host\r\n".to_string());
+        assert!(matches!(
+            build_connect_target(&invalid, &InMemorySecretStore::new()),
+            Err(CoreError::InvalidProfile(_))
+        ));
     }
 }

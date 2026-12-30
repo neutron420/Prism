@@ -10,13 +10,13 @@ use prism_core::{
     KvDatabase, KvTtl, KvValue, ResourceDetail, ResourceKind, ResourceProvider, ResourceRef,
     ResourceSummary, ServiceKind, StatusLevel, ensure_writable,
 };
-use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use redis::aio::{ConnectionManager, ConnectionManagerConfig, MultiplexedConnection};
 use redis::{Client, FromRedisValue};
 use serde_json::Value;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::config::{DEFAULT_DATABASES, RedisEndpoint};
+use crate::config::{DEFAULT_DATABASES, RedisEndpoint, RedisTls};
 use crate::value::{
     COLLECTION_PAGE, DEFAULT_MAX_BYTES, RANGE_LAST, RANGE_PAGE, STREAM_PAGE, array_json,
     collection_length_command, count_to_u64, key_text, member_text, normalize_cursor,
@@ -39,6 +39,43 @@ const DATABASE_LABEL: &str = "Database";
 static ROOT_KINDS: LazyLock<Vec<ResourceKind>> =
     LazyLock::new(|| vec![ResourceKind::Other(DATABASE_LABEL.to_string())]);
 
+/// Aborts a manually spawned Redis multiplexed driver task on drop or explicit `clear()`.
+struct DriverGuard {
+    abort: tokio::task::AbortHandle,
+}
+
+impl DriverGuard {
+    fn new(abort: tokio::task::AbortHandle) -> Self {
+        Self { abort }
+    }
+
+    fn abort(&self) {
+        self.abort.abort();
+    }
+
+    fn is_finished(&self) -> bool {
+        self.abort.is_finished()
+    }
+}
+
+impl Drop for DriverGuard {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
+#[derive(Clone)]
+struct TunneledConn {
+    conn: MultiplexedConnection,
+    driver: Arc<DriverGuard>,
+}
+
+#[derive(Clone)]
+enum RedisConn {
+    Managed(ConnectionManager),
+    Tunneled(TunneledConn),
+}
+
 /// Connection managers keyed by logical database index.
 ///
 /// A `ConnectionManager` multiplexes commands over one physical connection, so switching
@@ -47,7 +84,7 @@ static ROOT_KINDS: LazyLock<Vec<ResourceKind>> =
 /// [`KeyValueProvider::for_database`] share this map.
 struct ConnectionPool {
     endpoint: Arc<RedisEndpoint>,
-    managers: Arc<Mutex<HashMap<u32, ConnectionManager>>>,
+    managers: Arc<Mutex<HashMap<u32, RedisConn>>>,
 }
 
 impl ConnectionPool {
@@ -58,36 +95,117 @@ impl ConnectionPool {
         }
     }
 
-    /// Returns a manager connected to `db`, creating and caching it on first use.
-    async fn manager(&self, db: u32) -> CoreResult<ConnectionManager> {
+    /// Returns a connection handle for `db`, creating and caching it on first use.
+    async fn manager(&self, db: u32) -> CoreResult<RedisConn> {
         let mut managers = self.managers.lock().await;
         if let Some(manager) = managers.get(&db) {
-            return Ok(manager.clone());
+            let stale =
+                matches!(manager, RedisConn::Tunneled(tunneled) if tunneled.driver.is_finished());
+            if !stale {
+                return Ok(manager.clone());
+            }
+            if let Some(RedisConn::Tunneled(tunneled)) = managers.remove(&db) {
+                tunneled.driver.abort();
+            }
         }
 
         if self.endpoint.tls().is_enabled() {
             crate::config::ensure_ring_provider();
         }
-        let client = Client::open(self.endpoint.connection_info(db))
-            .map_err(|err| map_redis_error("could not build the Redis client", err))?;
-        let config = ConnectionManagerConfig::new()
-            .set_connection_timeout(Some(CONNECTION_TIMEOUT))
-            .set_response_timeout(Some(RESPONSE_TIMEOUT))
-            .set_min_delay(Duration::from_millis(100))
-            .set_max_delay(Duration::from_millis(250))
-            .set_number_of_retries(CONNECTION_RETRIES);
-        let manager = ConnectionManager::new_with_config(client, config)
-            .await
-            .map_err(|err| map_redis_error("could not connect to Redis", err))?;
+        let conn = if let (RedisTls::VerifyFull, Some(sni)) =
+            (self.endpoint.tls(), self.endpoint.tls_server_name())
+        {
+            connect_tunneled_verified(&self.endpoint, sni, db).await?
+        } else {
+            let client = Client::open(self.endpoint.connection_info(db))
+                .map_err(|err| map_redis_error("could not build the Redis client", err))?;
+            let config = ConnectionManagerConfig::new()
+                .set_connection_timeout(Some(CONNECTION_TIMEOUT))
+                .set_response_timeout(Some(RESPONSE_TIMEOUT))
+                .set_min_delay(Duration::from_millis(100))
+                .set_max_delay(Duration::from_millis(250))
+                .set_number_of_retries(CONNECTION_RETRIES);
+            let manager = ConnectionManager::new_with_config(client, config)
+                .await
+                .map_err(|err| map_redis_error("could not connect to Redis", err))?;
+            RedisConn::Managed(manager)
+        };
 
-        managers.insert(db, manager.clone());
-        Ok(manager)
+        managers.insert(db, conn.clone());
+        Ok(conn)
     }
 
-    /// Drops every cached manager, closing the physical connections when the last clone is gone.
+    /// Aborts `driver` and evicts `db` only if it still points to the same tunneled generation.
+    async fn evict_tunneled(&self, db: u32, driver: &Arc<DriverGuard>) {
+        driver.abort();
+        let mut managers = self.managers.lock().await;
+        let matches_current = matches!(
+            managers.get(&db),
+            Some(RedisConn::Tunneled(current)) if Arc::ptr_eq(&current.driver, driver)
+        );
+        if matches_current {
+            managers.remove(&db);
+        }
+    }
+
+    /// Drops every cached connection and aborts any tunneled driver tasks immediately.
     async fn clear(&self) {
-        self.managers.lock().await.clear();
+        let entries: Vec<RedisConn> = self
+            .managers
+            .lock()
+            .await
+            .drain()
+            .map(|(_, conn)| conn)
+            .collect();
+        for entry in entries {
+            if let RedisConn::Tunneled(tunneled) = entry {
+                tunneled.driver.abort();
+            }
+        }
     }
+}
+
+fn is_dead_connection_error(err: &redis::RedisError) -> bool {
+    err.is_connection_dropped() || err.is_io_error() || err.is_connection_refusal()
+}
+
+async fn connect_tunneled_verified(
+    endpoint: &RedisEndpoint,
+    sni: &str,
+    db: u32,
+) -> CoreResult<RedisConn> {
+    let server_name = rustls::pki_types::ServerName::try_from(sni.to_string()).map_err(|_| {
+        CoreError::InvalidProfile(format!("invalid TLS server name override: {sni}"))
+    })?;
+    let connector = crate::config::build_verified_tls_connector()?;
+    let dial_host = endpoint.host().trim_matches(['[', ']']);
+    let tcp = tokio::time::timeout(
+        CONNECTION_TIMEOUT,
+        tokio::net::TcpStream::connect((dial_host, endpoint.port())),
+    )
+    .await
+    .map_err(|_| CoreError::Timeout)?
+    .map_err(|err| CoreError::Connection(format!("could not connect to Redis tunnel: {err}")))?;
+    let tls_stream = tokio::time::timeout(CONNECTION_TIMEOUT, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| CoreError::Timeout)?
+        .map_err(|err| CoreError::Connection(format!("Redis TLS handshake failed: {err}")))?;
+    let (conn, driver) = tokio::time::timeout(
+        CONNECTION_TIMEOUT,
+        MultiplexedConnection::new_with_config(
+            &endpoint.redis_settings(db),
+            tls_stream,
+            redis::AsyncConnectionConfig::default(),
+        ),
+    )
+    .await
+    .map_err(|_| CoreError::Timeout)?
+    .map_err(|err| map_redis_error("could not initialize tunneled Redis session", err))?;
+    let handle = tokio::spawn(driver);
+    Ok(RedisConn::Tunneled(TunneledConn {
+        conn,
+        driver: Arc::new(DriverGuard::new(handle.abort_handle())),
+    }))
 }
 
 /// Redis connection provider.
@@ -143,11 +261,31 @@ impl RedisProvider {
 
     /// Runs `command` against logical database `db`.
     async fn query<T: FromRedisValue>(&self, db: u32, command: &redis::Cmd) -> CoreResult<T> {
-        let mut manager = self.pool.manager(db).await?;
-        command
-            .query_async(&mut manager)
-            .await
-            .map_err(|err| map_redis_error("Redis command failed", err))
+        let manager = self.pool.manager(db).await?;
+        let result = match manager {
+            RedisConn::Managed(mut conn) => command.query_async(&mut conn).await,
+            RedisConn::Tunneled(mut tunneled) => {
+                match tokio::time::timeout(
+                    RESPONSE_TIMEOUT,
+                    command.query_async(&mut tunneled.conn),
+                )
+                .await
+                {
+                    Ok(Ok(value)) => Ok(value),
+                    Ok(Err(err)) => {
+                        if is_dead_connection_error(&err) {
+                            self.pool.evict_tunneled(db, &tunneled.driver).await;
+                        }
+                        Err(err)
+                    }
+                    Err(_) => {
+                        self.pool.evict_tunneled(db, &tunneled.driver).await;
+                        return Err(CoreError::Timeout);
+                    }
+                }
+            }
+        };
+        result.map_err(|err| map_redis_error("Redis command failed", err))
     }
 
     /// Runs `command` against this handle's database.
@@ -760,5 +898,205 @@ mod tests {
         assert!(provider.read_only());
         assert_eq!(provider.kind(), ServiceKind::Redis);
         assert_eq!(provider.id(), profile.id);
+    }
+
+    #[tokio::test]
+    async fn tunneled_verified_connect_rejects_invalid_sni_and_non_tls_peer() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.write_all(b"+PONG\r\n").await;
+            }
+        });
+
+        let endpoint = RedisEndpoint::new(
+            "127.0.0.1",
+            port,
+            0,
+            crate::config::RedisAuth::new(None, None),
+        )
+        .with_tls(RedisTls::VerifyFull)
+        .with_tls_server_name(Some("cache.prod.internal".to_string()));
+
+        // Invalid SNI fails cleanly before dialing.
+        let invalid = connect_tunneled_verified(&endpoint, "bad host name", 0).await;
+        assert!(matches!(invalid, Err(CoreError::InvalidProfile(_))));
+
+        // Plaintext server must fail TLS verification (never silently downgrade to plaintext).
+        let plain_err = connect_tunneled_verified(&endpoint, "cache.prod.internal", 0).await;
+        match plain_err {
+            Err(CoreError::Connection(_)) | Err(CoreError::Internal(_)) => {}
+            Ok(_) => panic!("verified tunneled Redis must never accept plaintext"),
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+
+        // Failed tunneled connect must not cache an entry or leak a driver task.
+        let pool = ConnectionPool::new(endpoint);
+        assert!(pool.manager(0).await.is_err());
+        assert!(pool.managers.lock().await.is_empty());
+        let _ = server.await;
+    }
+
+    async fn spawn_mock_redis_ok_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (reader, mut writer) = sock.into_split();
+                    let mut reader = BufReader::new(reader);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let Some(count) = line
+                            .trim_end()
+                            .strip_prefix('*')
+                            .and_then(|s| s.parse::<usize>().ok())
+                        else {
+                            break;
+                        };
+                        for _ in 0..count {
+                            line.clear();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let Some(len) = line
+                                .trim_end()
+                                .strip_prefix('$')
+                                .and_then(|s| s.parse::<usize>().ok())
+                            else {
+                                return;
+                            };
+                            let mut payload = vec![0u8; len + 2];
+                            if reader.read_exact(&mut payload).await.is_err() {
+                                return;
+                            }
+                        }
+                        if writer.write_all(b"+OK\r\n").await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    #[tokio::test]
+    async fn driver_guard_aborts_on_drop_and_pool_clear_without_evicting_replacement() {
+        // Explicit abort stops a live pending task promptly.
+        let mut handle = tokio::spawn(std::future::pending::<()>());
+        let guard = DriverGuard::new(handle.abort_handle());
+        assert!(!guard.is_finished());
+        guard.abort();
+        assert!((&mut handle).await.unwrap_err().is_cancelled());
+
+        // Dropping the last guard also aborts its task.
+        let drop_handle = tokio::spawn(std::future::pending::<()>());
+        let drop_guard = DriverGuard::new(drop_handle.abort_handle());
+        drop(drop_guard);
+        assert!(drop_handle.await.unwrap_err().is_cancelled());
+
+        // `evict_tunneled` must only remove the entry whose driver Arc matches.
+        let endpoint = RedisEndpoint::new(
+            "127.0.0.1",
+            6379,
+            0,
+            crate::config::RedisAuth::new(None, None),
+        );
+        let pool = ConnectionPool::new(endpoint);
+        let (addr, server) = spawn_mock_redis_ok_server().await;
+        let info =
+            redis::RedisConnectionInfo::default().set_protocol(redis::ProtocolVersion::RESP2);
+        let s1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (c1, d1) = MultiplexedConnection::new_with_config(
+            &info,
+            s1,
+            redis::AsyncConnectionConfig::default(),
+        )
+        .await
+        .unwrap();
+        let mut h1 = tokio::spawn(d1);
+        let g1 = Arc::new(DriverGuard::new(h1.abort_handle()));
+        let s2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (c2, d2) = MultiplexedConnection::new_with_config(
+            &info,
+            s2,
+            redis::AsyncConnectionConfig::default(),
+        )
+        .await
+        .unwrap();
+        let mut h2 = tokio::spawn(d2);
+        let g2 = Arc::new(DriverGuard::new(h2.abort_handle()));
+
+        pool.managers.lock().await.insert(
+            0,
+            RedisConn::Tunneled(TunneledConn {
+                conn: c2,
+                driver: Arc::clone(&g2),
+            }),
+        );
+        // Evicting old generation `g1` aborts `g1` but leaves replacement `g2` cached and alive.
+        pool.evict_tunneled(0, &g1).await;
+        assert!((&mut h1).await.unwrap_err().is_cancelled());
+        assert!(pool.managers.lock().await.contains_key(&0));
+        assert!(!g2.is_finished());
+        drop(c1);
+
+        // `clear()` removes the cached entry and aborts the active driver task immediately.
+        pool.clear().await;
+        assert!(pool.managers.lock().await.is_empty());
+        assert!((&mut h2).await.unwrap_err().is_cancelled());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn manager_evicts_entry_when_driver_already_finished() {
+        let endpoint =
+            RedisEndpoint::new("127.0.0.1", 1, 0, crate::config::RedisAuth::new(None, None));
+        let pool = ConnectionPool::new(endpoint);
+        let (addr, server) = spawn_mock_redis_ok_server().await;
+        let info =
+            redis::RedisConnectionInfo::default().set_protocol(redis::ProtocolVersion::RESP2);
+        let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (conn, driver) = MultiplexedConnection::new_with_config(
+            &info,
+            sock,
+            redis::AsyncConnectionConfig::default(),
+        )
+        .await
+        .unwrap();
+        let done = tokio::spawn(async {});
+        let done_abort = done.abort_handle();
+        let _ = done.await;
+        tokio::spawn(driver).abort();
+        pool.managers.lock().await.insert(
+            0,
+            RedisConn::Tunneled(TunneledConn {
+                conn,
+                driver: Arc::new(DriverGuard::new(done_abort)),
+            }),
+        );
+        // Calling manager(0) sees the finished driver, evicts it, and attempts a fresh connect
+        // (which fails cleanly on port 1 instead of returning the dead cached handle).
+        assert!(pool.manager(0).await.is_err());
+        assert!(pool.managers.lock().await.is_empty());
+        server.abort();
     }
 }

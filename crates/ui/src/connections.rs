@@ -2237,7 +2237,7 @@ pub fn resolved_primary_database(
     databases.and_then(|databases| databases.first()).cloned()
 }
 
-type ConnectOutcome = Result<
+pub(crate) type ConnectOutcome = Result<
     (
         Arc<dyn ConnectionProvider>,
         Option<Arc<prism_tunnel::SshTunnel>>,
@@ -2245,7 +2245,7 @@ type ConnectOutcome = Result<
     ConnectFailure,
 >;
 
-enum ConnectFailure {
+pub(crate) enum ConnectFailure {
     HostKeyUnknown(prism_tunnel::HostKeyChallenge),
     Other(String),
 }
@@ -2263,7 +2263,7 @@ impl std::fmt::Display for ConnectFailure {
     }
 }
 
-async fn connect_with_optional_tunnel(
+pub(crate) async fn connect_with_optional_tunnel(
     providers: Arc<prism_core::ProviderRegistry>,
     mut profile: ConnectionProfile,
     secrets: Arc<dyn prism_core::SecretStore>,

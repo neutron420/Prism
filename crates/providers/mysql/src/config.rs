@@ -35,6 +35,8 @@ pub struct MySqlEndpoint {
     pub database: Option<String>,
     /// TLS policy.
     pub tls: TlsMode,
+    /// Optional hostname override used for TLS certificate verification over SSH tunnels.
+    pub tls_server_name: Option<String>,
 }
 
 impl fmt::Debug for MySqlEndpoint {
@@ -53,6 +55,7 @@ impl fmt::Debug for MySqlEndpoint {
             )
             .field("database", &self.database)
             .field("tls", &self.tls)
+            .field("tls_server_name", &self.tls_server_name)
             .finish()
     }
 }
@@ -101,6 +104,23 @@ impl MySqlEndpoint {
             .filter(|name| !name.is_empty())
             .map(str::to_string);
 
+        let tls_server_name = match profile
+            .tls_server_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            Some(name) => {
+                if name.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+                    return Err(CoreError::InvalidProfile(
+                        "invalid TLS server name override".to_string(),
+                    ));
+                }
+                Some(name.to_string())
+            }
+            None => None,
+        };
+
         Ok(Self {
             host,
             port,
@@ -108,6 +128,7 @@ impl MySqlEndpoint {
             password,
             database,
             tls: profile.tls,
+            tls_server_name,
         })
     }
 
@@ -126,7 +147,7 @@ impl MySqlEndpoint {
 
         if use_tls {
             let ssl_opts = if verify_cert {
-                SslOpts::default()
+                SslOpts::default().with_danger_tls_hostname_override(self.tls_server_name.clone())
             } else {
                 SslOpts::default()
                     .with_danger_accept_invalid_certs(true)
@@ -211,5 +232,30 @@ mod tests {
             .opts(false, false)
             .unwrap();
         assert!(disable.ssl_opts().is_none());
+    }
+
+    #[test]
+    fn verify_full_applies_tls_server_name_override_without_weakening_checks() {
+        let secrets = InMemorySecretStore::new();
+        let mut profile = mysql_profile(TlsMode::VerifyFull);
+        profile.host = "127.0.0.1".to_string();
+        profile.port = Some(43306);
+        profile.tls_server_name = Some("db.prod.internal".to_string());
+
+        let opts = MySqlEndpoint::from_profile(&profile, &secrets)
+            .unwrap()
+            .opts(true, true)
+            .unwrap();
+        let ssl = opts.ssl_opts().expect("TLS options enabled");
+        assert!(!ssl.accept_invalid_certs());
+        assert!(!ssl.skip_domain_validation());
+        assert_eq!(ssl.tls_hostname_override(), Some("db.prod.internal"));
+
+        let mut invalid = profile;
+        invalid.tls_server_name = Some("bad host\nname".to_string());
+        assert!(matches!(
+            MySqlEndpoint::from_profile(&invalid, &secrets),
+            Err(CoreError::InvalidProfile(_))
+        ));
     }
 }

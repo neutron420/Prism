@@ -110,6 +110,7 @@ pub struct RedisEndpoint {
     port: u16,
     db: u32,
     tls: RedisTls,
+    tls_server_name: Option<String>,
     auth: RedisAuth,
 }
 
@@ -121,6 +122,7 @@ impl RedisEndpoint {
             port,
             db,
             tls: RedisTls::None,
+            tls_server_name: None,
             auth,
         }
     }
@@ -128,6 +130,12 @@ impl RedisEndpoint {
     /// Overrides the transport TLS policy on this endpoint.
     pub fn with_tls(mut self, tls: RedisTls) -> Self {
         self.tls = tls;
+        self
+    }
+
+    /// Sets an optional TLS SNI server name override for SSH-tunneled connections.
+    pub fn with_tls_server_name(mut self, server_name: Option<String>) -> Self {
+        self.tls_server_name = server_name;
         self
     }
 
@@ -194,11 +202,29 @@ impl RedisEndpoint {
             .unwrap_or(0);
         let auth = resolve_auth(profile, secrets)?;
 
+        let tls_server_name = match profile
+            .tls_server_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            Some(name) => {
+                if name.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+                    return Err(CoreError::InvalidProfile(
+                        "invalid TLS server name override".to_string(),
+                    ));
+                }
+                Some(name.to_string())
+            }
+            None => None,
+        };
+
         Ok(Self {
             host: host.to_string(),
             port,
             db,
             tls,
+            tls_server_name,
             auth,
         })
     }
@@ -223,18 +249,18 @@ impl RedisEndpoint {
         self.tls
     }
 
+    /// Optional TLS SNI hostname override used over SSH tunnels.
+    pub fn tls_server_name(&self) -> Option<&str> {
+        self.tls_server_name.as_deref()
+    }
+
     /// Credentials, for tests and diagnostics. The password is already redacted by `Debug`.
     pub fn auth(&self) -> &RedisAuth {
         &self.auth
     }
 
-    /// Builds the driver connection info for one logical database.
-    ///
-    /// Passing `db` explicitly lets
-    /// [`KeyValueProvider::for_database`](prism_core::KeyValueProvider::for_database) open a
-    /// `ConnectionManager` that is already `SELECT`ed into the requested database, which is
-    /// required because a `ConnectionManager` multiplexes commands over one connection.
-    pub fn connection_info(&self, db: u32) -> ConnectionInfo {
+    /// Builds the Redis protocol/auth settings for one logical database.
+    pub fn redis_settings(&self, db: u32) -> RedisConnectionInfo {
         let mut redis = RedisConnectionInfo::default()
             .set_db(i64::from(db))
             .set_protocol(ProtocolVersion::RESP2);
@@ -244,6 +270,17 @@ impl RedisEndpoint {
         if let Some(password) = &self.auth.password {
             redis = redis.set_password(password);
         }
+        redis
+    }
+
+    /// Builds the driver connection info for one logical database.
+    ///
+    /// Passing `db` explicitly lets
+    /// [`KeyValueProvider::for_database`](prism_core::KeyValueProvider::for_database) open a
+    /// `ConnectionManager` that is already `SELECT`ed into the requested database, which is
+    /// required because a `ConnectionManager` multiplexes commands over one connection.
+    pub fn connection_info(&self, db: u32) -> ConnectionInfo {
+        let redis = self.redis_settings(db);
 
         let addr = match self.tls {
             RedisTls::None => ConnectionAddr::Tcp(self.host.clone(), self.port),
@@ -286,6 +323,38 @@ impl RedisEndpoint {
         };
         format!("{scheme}://{host}:{}/{db}", self.port)
     }
+}
+
+/// Builds a verified `rustls` + `ring` TLS connector using the platform root certificate store.
+///
+/// Fails closed if no trusted root certificates are available; never falls back to insecure TLS.
+pub(crate) fn build_verified_tls_connector() -> CoreResult<tokio_rustls::TlsConnector> {
+    use std::sync::Arc;
+
+    let native = rustls_native_certs::load_native_certs();
+    for error in &native.errors {
+        tracing::warn!("failed to load a platform root certificate: {error}");
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    let (added, ignored) = roots.add_parsable_certificates(native.certs);
+    if added == 0 {
+        return Err(CoreError::Internal(
+            "no trusted root certificates were loaded from the platform certificate store"
+                .to_string(),
+        ));
+    }
+    if ignored > 0 {
+        tracing::warn!("ignored {ignored} unparsable platform root certificate(s)");
+    }
+
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| CoreError::Internal(format!("Redis TLS setup failed: {err}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
 }
 
 /// Parses a logical database index, returning `None` for blank or invalid values.
@@ -639,5 +708,34 @@ mod tests {
         let tls = endpoint.with_tls(RedisTls::VerifyFull);
         assert_eq!(tls.url(), "rediss://redis.internal:6379/4");
         assert!(!tls.url().contains("secret"));
+    }
+
+    #[test]
+    fn tls_server_name_is_validated_and_preserved_for_tunnels() {
+        let mut prof = profile("127.0.0.1", Some("1"));
+        prof.port = Some(46379);
+        prof.tls = TlsMode::VerifyFull;
+        prof.tls_server_name = Some("cache.prod.internal".to_string());
+        let secrets = store_for(&prof, "s3cret");
+
+        let endpoint = RedisEndpoint::from_profile(&prof, &secrets).unwrap();
+        assert_eq!(endpoint.tls(), RedisTls::VerifyFull);
+        assert_eq!(endpoint.tls_server_name(), Some("cache.prod.internal"));
+        assert_eq!(endpoint.redis_settings(1).db(), 1);
+
+        let mut invalid = prof;
+        invalid.tls_server_name = Some("bad host\n".to_string());
+        assert!(matches!(
+            RedisEndpoint::from_profile(&invalid, &secrets),
+            Err(CoreError::InvalidProfile(_))
+        ));
+    }
+
+    #[test]
+    fn verified_tls_connector_never_falls_back_to_insecure() {
+        match build_verified_tls_connector() {
+            Ok(_) => {}
+            Err(err) => assert!(matches!(err, CoreError::Internal(_)), "{err:?}"),
+        }
     }
 }
