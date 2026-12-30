@@ -1452,7 +1452,8 @@ impl WorkspaceView {
 
     /// First-run center view: product hero, starting actions and keyboard shortcuts.
     fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
-        const SHORTCUTS: [(&str, &str); 7] = [
+        const SHORTCUTS: [(&str, &str); 8] = [
+            ("Command palette", "Ctrl+K"),
             ("New connection", "Ctrl+N"),
             ("New query console", "Ctrl+Shift+Q"),
             ("Run query", "Ctrl+Enter"),
@@ -1461,25 +1462,16 @@ impl WorkspaceView {
             ("Completions", "Ctrl+Space"),
             ("Toggle theme", "Ctrl+Shift+T"),
         ];
-        const BRAND_STRIP: [ServiceKind; 8] = [
-            ServiceKind::Postgres,
-            ServiceKind::Mssql,
-            ServiceKind::MongoDb,
-            ServiceKind::Redis,
-            ServiceKind::RabbitMq,
-            ServiceKind::Kubernetes,
-            ServiceKind::Minio,
-            ServiceKind::Jenkins,
-        ];
 
         let theme = cx.theme().clone();
 
         let brand_strip = h_flex()
+            .flex_wrap()
             .items_center()
             .justify_center()
             .gap(px(10.))
             .children(
-                BRAND_STRIP
+                ServiceKind::ALL
                     .into_iter()
                     .map(|kind| service_brand_icon(kind, px(16.))),
             );
@@ -1500,7 +1492,7 @@ impl WorkspaceView {
 
         let get_started = v_flex()
             .flex_1()
-            .min_w_0()
+            .min_w(px(260.))
             .gap_3()
             .p_5()
             .rounded(px(10.))
@@ -1557,11 +1549,16 @@ impl WorkspaceView {
         for (label, keys) in SHORTCUTS {
             shortcuts = shortcuts.child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .justify_between()
                     .items_center()
-                    .gap_4()
+                    .gap_3()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_sm()
                             .text_color(theme.muted_foreground)
                             .child(label),
@@ -1569,6 +1566,7 @@ impl WorkspaceView {
                     .child(
                         div()
                             .flex_none()
+                            .whitespace_nowrap()
                             .px(px(6.))
                             .py(px(2.))
                             .rounded(px(5.))
@@ -1585,7 +1583,7 @@ impl WorkspaceView {
 
         let keyboard = v_flex()
             .flex_1()
-            .min_w_0()
+            .min_w(px(260.))
             .gap_3()
             .p_5()
             .rounded(px(10.))
@@ -1599,6 +1597,7 @@ impl WorkspaceView {
         let content = v_flex().w_full().max_w(px(680.)).gap_6().child(hero).child(
             h_flex()
                 .w_full()
+                .flex_wrap()
                 .items_start()
                 .gap_4()
                 .child(get_started)
@@ -7678,6 +7677,25 @@ mod tests {
         assert!(
             focused,
             "the empty dock hands keyboard focus back to the workspace"
+        );
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        let welcome = vcx
+            .debug_bounds("welcome-panel")
+            .expect("welcome-panel must render when center dock is empty");
+        let started = vcx
+            .debug_bounds("welcome-get-started")
+            .expect("welcome-get-started card must render");
+        let shortcuts = vcx
+            .debug_bounds("welcome-shortcuts")
+            .expect("welcome-shortcuts card must render");
+        assert!(
+            started.right() <= welcome.right() + px(1.)
+                && shortcuts.right() <= welcome.right() + px(1.),
+            "welcome cards must fit within welcome-panel without horizontal overflow"
         );
 
         vcx.update(|window, cx| {

@@ -26,7 +26,6 @@ pub mod sql_panel;
 pub mod sql_snippets;
 #[cfg(test)]
 pub mod test_support;
-pub mod welcome_panel;
 
 pub use bucket_panel::{BucketPanel, BucketPanelEvent};
 pub use cicd_panel::{CiCdPanel, CiCdPanelEvent};
@@ -54,4 +53,3 @@ pub use sql_panel::{
     PreviewForeignKeyRow, ResultNavigateBack, ResultNavigateForward, ShowObjectInfo, SqlPanel,
     SqlPanelEvent,
 };
-pub use welcome_panel::WelcomePanel;
