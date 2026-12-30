@@ -26,7 +26,7 @@ use tiberius::{Config, QueryItem, QueryStream, Row, ToSql};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::config::build_config;
+use crate::config::build_connect_target;
 use crate::conn::{self, MssqlClient};
 use crate::decode::{column_type_name, decode};
 use crate::diagram;
@@ -95,6 +95,7 @@ struct Shared {
     read_only: bool,
     closed: AtomicBool,
     config: Config,
+    tcp_addr: Option<String>,
     meta: Mutex<Option<MssqlClient>>,
     sessions: std::sync::Mutex<Vec<Weak<Mutex<Option<MssqlClient>>>>>,
 }
@@ -132,12 +133,19 @@ pub struct MssqlProvider {
 }
 
 impl MssqlProvider {
-    fn from_parts(id: Uuid, read_only: bool, config: Config, client: Option<MssqlClient>) -> Self {
+    fn from_parts(
+        id: Uuid,
+        read_only: bool,
+        config: Config,
+        tcp_addr: Option<String>,
+        client: Option<MssqlClient>,
+    ) -> Self {
         let shared = Arc::new(Shared {
             id,
             read_only,
             closed: AtomicBool::new(false),
             config,
+            tcp_addr,
             meta: Mutex::new(client),
             sessions: std::sync::Mutex::new(Vec::new()),
         });
@@ -157,8 +165,25 @@ impl MssqlProvider {
 
     /// Opens a provider and connects eagerly so configuration errors surface immediately.
     pub async fn open(config: Config, id: Uuid, read_only: bool) -> CoreResult<Self> {
-        let client = conn::connect(&config).await?;
-        Ok(Self::from_parts(id, read_only, config, Some(client)))
+        Self::open_with_target(config, None, id, read_only).await
+    }
+
+    /// Opens a provider using an optional direct TCP tunnel address while keeping `config`'s host
+    /// for TLS SNI and certificate hostname verification.
+    pub async fn open_with_target(
+        config: Config,
+        tcp_addr: Option<String>,
+        id: Uuid,
+        read_only: bool,
+    ) -> CoreResult<Self> {
+        let client = conn::connect_with_target(&config, tcp_addr.as_deref()).await?;
+        Ok(Self::from_parts(
+            id,
+            read_only,
+            config,
+            tcp_addr,
+            Some(client),
+        ))
     }
 
     /// Opens a provider from an already built `tiberius` configuration.
@@ -181,7 +206,10 @@ impl MssqlProvider {
         slot: &'a mut Option<MssqlClient>,
     ) -> CoreResult<&'a mut MssqlClient> {
         if slot.is_none() {
-            *slot = Some(conn::connect(&self.shared.config).await?);
+            *slot = Some(
+                conn::connect_with_target(&self.shared.config, self.shared.tcp_addr.as_deref())
+                    .await?,
+            );
         }
         slot.as_mut()
             .ok_or_else(|| CoreError::Internal("missing MSSQL client".to_string()))
@@ -250,9 +278,12 @@ impl MssqlProvider {
     }
 
     async fn connect_inspection_client(&self) -> CoreResult<MssqlClient> {
-        tokio::time::timeout(META_TIMEOUT, conn::connect(&self.shared.config))
-            .await
-            .map_err(|_| CoreError::Timeout)?
+        tokio::time::timeout(
+            META_TIMEOUT,
+            conn::connect_with_target(&self.shared.config, self.shared.tcp_addr.as_deref()),
+        )
+        .await
+        .map_err(|_| CoreError::Timeout)?
     }
 }
 
@@ -522,7 +553,10 @@ impl SqlProvider for MssqlProvider {
         // `disconnect()` may have run while we waited for the lock.
         self.ensure_open()?;
         if guard.is_none() {
-            *guard = Some(conn::connect(&self.shared.config).await?);
+            *guard = Some(
+                conn::connect_with_target(&self.shared.config, self.shared.tcp_addr.as_deref())
+                    .await?,
+            );
         }
         let client = guard
             .take()
@@ -597,7 +631,8 @@ impl SqlProvider for MssqlProvider {
         // The explain request uses a dedicated connection so session state such as SHOWPLAN_XML
         // ON can never leak into the console's main client.
         let mut client = {
-            let connect = conn::connect(&self.shared.config);
+            let connect =
+                conn::connect_with_target(&self.shared.config, self.shared.tcp_addr.as_deref());
             tokio::select! {
                 result = connect => result?,
                 _ = wait_for_cancel(req.cancel.as_ref()) => return Err(CoreError::Cancelled),
@@ -1498,10 +1533,11 @@ impl ProviderFactory for MssqlProviderFactory {
             .as_deref()
             .map(str::trim)
             .is_some_and(|database| !database.is_empty());
-        let config = build_config(profile, secrets.as_ref())?;
-        let provider = MssqlProvider::open(config, profile.id, profile.read_only)
-            .await
-            .map_err(|err| annotate_default_database_error(err, has_explicit_database))?;
+        let (config, tcp_addr) = build_connect_target(profile, secrets.as_ref())?;
+        let provider =
+            MssqlProvider::open_with_target(config, tcp_addr, profile.id, profile.read_only)
+                .await
+                .map_err(|err| annotate_default_database_error(err, has_explicit_database))?;
         Ok(Arc::new(provider))
     }
 }
@@ -2077,8 +2113,9 @@ mod tests {
 
     fn offline(read_only: bool) -> MssqlProvider {
         let profile = profile(credentials(), read_only);
-        let config = build_config(&profile, &InMemorySecretStore::new()).expect("config");
-        MssqlProvider::from_parts(profile.id, read_only, config, None)
+        let config =
+            crate::config::build_config(&profile, &InMemorySecretStore::new()).expect("config");
+        MssqlProvider::from_parts(profile.id, read_only, config, None, None)
     }
 
     #[test]

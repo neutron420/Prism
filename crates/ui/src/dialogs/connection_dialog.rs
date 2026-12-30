@@ -1228,19 +1228,46 @@ impl ConnectionDialogView {
         };
 
         let providers = self.providers.clone();
-        // A secret typed into the form has not been saved yet, so overlay it on the persisted
-        // secret backend for this test only.
-        let secrets: Arc<dyn SecretStore> = match (secret, profile.auth.secret_key().cloned()) {
-            (Some(secret), Some(key)) => Arc::new(OverlaySecretStore::with_secret(
-                self.secrets.clone(),
-                key,
-                secret,
-            )),
-            _ => self.secrets.clone(),
-        };
+        // Overlay newly typed DB and SSH secrets for this test only without mutating the keyring.
+        let secrets = build_test_secrets(
+            self.secrets.clone(),
+            secret.zip(profile.auth.secret_key().cloned()),
+            self.form.ssh_tunnel_secret(),
+        );
         let task = runtime::spawn_io(cx, async move {
-            let provider = providers.connect(&profile, secrets).await?;
-            let result = provider.test_connection().await;
+            struct TunnelCloseGuard(Option<Arc<prism_tunnel::SshTunnel>>);
+            impl Drop for TunnelCloseGuard {
+                fn drop(&mut self) {
+                    if let Some(tunnel) = self.0.take() {
+                        tunnel.close();
+                    }
+                }
+            }
+
+            let connect_result = tokio::time::timeout(
+                Duration::from_secs(30),
+                crate::connections::connect_with_optional_tunnel(providers, profile, secrets),
+            )
+            .await;
+            let (provider, tunnel) = match connect_result {
+                Err(_) => return Err(prism_core::CoreError::Timeout),
+                Ok(Err(crate::connections::ConnectFailure::HostKeyUnknown(challenge))) => {
+                    return Err(prism_core::CoreError::Connection(format!(
+                        "Unknown SSH host key for {}:{} ({}). Save and connect once to review \
+                         and trust this host key.",
+                        challenge.host, challenge.port, challenge.fingerprint
+                    )));
+                }
+                Ok(Err(crate::connections::ConnectFailure::Other(message))) => {
+                    return Err(prism_core::CoreError::Connection(message));
+                }
+                Ok(Ok(pair)) => pair,
+            };
+            let _tunnel_guard = TunnelCloseGuard(tunnel);
+            let result = tokio::time::timeout(Duration::from_secs(30), provider.test_connection())
+                .await
+                .map_err(|_| prism_core::CoreError::Timeout)
+                .and_then(|res| res);
             let _ = provider.disconnect().await;
             result
         });
@@ -2109,6 +2136,22 @@ impl Render for ConnectionDialogView {
             .child(server_card)
             .when_some(ssh_card, |this, card| this.child(card))
             .child(auth_card)
+    }
+}
+
+/// Layers newly typed DB and SSH secrets onto `base` for a transient Test Connection run.
+fn build_test_secrets(
+    base: Arc<dyn SecretStore>,
+    db_secret: Option<(String, SecretKey)>,
+    ssh_secret: Option<(SecretKey, String)>,
+) -> Arc<dyn SecretStore> {
+    let with_db: Arc<dyn SecretStore> = match db_secret {
+        Some((secret, key)) => Arc::new(OverlaySecretStore::with_secret(base, key, secret)),
+        None => base,
+    };
+    match ssh_secret {
+        Some((key, secret)) => Arc::new(OverlaySecretStore::with_secret(with_db, key, secret)),
+        None => with_db,
     }
 }
 
@@ -3001,5 +3044,24 @@ mod tests {
                 && n.contains("hostname verification")
                 && n.contains("Verify Full")));
         });
+    }
+
+    #[test]
+    fn build_test_secrets_overlays_both_db_and_ssh_without_mutating_base() {
+        use prism_core::{InMemorySecretStore, SecretStore as _};
+        use std::sync::Arc;
+
+        let base = Arc::new(InMemorySecretStore::new());
+        let db_key = SecretKey::for_profile(Uuid::new_v4());
+        let ssh_key = SecretKey::for_ssh_password(Uuid::new_v4());
+        let overlaid = super::build_test_secrets(
+            base.clone(),
+            Some(("db-temp".to_string(), db_key.clone())),
+            Some((ssh_key.clone(), "ssh-temp".to_string())),
+        );
+        assert_eq!(overlaid.get(&db_key).unwrap().as_deref(), Some("db-temp"));
+        assert_eq!(overlaid.get(&ssh_key).unwrap().as_deref(), Some("ssh-temp"));
+        assert_eq!(base.get(&db_key).unwrap(), None);
+        assert_eq!(base.get(&ssh_key).unwrap(), None);
     }
 }

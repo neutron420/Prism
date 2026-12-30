@@ -241,6 +241,20 @@ pub(crate) async fn connect(
     secrets: &dyn SecretStore,
 ) -> CoreResult<Arc<MongoDbProvider>> {
     let uri = resolve_uri(profile, secrets)?;
+    let requires_verified_tls = matches!(profile.tls, TlsMode::VerifyFull)
+        || (matches!(profile.tls, TlsMode::Prefer) && mongo_uri::is_srv_uri(&uri));
+    if profile
+        .tls_server_name
+        .as_deref()
+        .is_some_and(|name| !name.trim().is_empty())
+        && requires_verified_tls
+    {
+        return Err(CoreError::Unsupported(
+            "mongodb 3.10.2 does not support TLS SNI hostname overrides over SSH tunnels with \
+             verified TLS (and replica sets/SRV advertise internal member hosts); connect directly \
+             without SSH tunneling or switch TLS Mode to Require only on a trusted private tunnel",
+        ));
+    }
     let mut options = ClientOptions::parse(&uri).await.map_err(|error| {
         CoreError::InvalidProfile(format!(
             "invalid MongoDB connection options: {}",
@@ -526,5 +540,35 @@ mod tests {
         assert_eq!(provider.kind(), ServiceKind::MongoDb);
         assert_eq!(provider.auth_source.as_deref(), Some("admin"));
         assert_eq!(provider.profile_database.as_deref(), Some("app"));
+    }
+
+    #[tokio::test]
+    async fn ssh_tunnel_verified_tls_fails_loudly_without_downgrading() {
+        let mut profile = make_profile("127.0.0.1");
+        profile.port = Some(47017);
+        profile.tls = TlsMode::VerifyFull;
+        profile.tls_server_name = Some("mongo.prod.internal".to_string());
+        let secrets = store_for(&profile, "s3cret");
+
+        let err = match connect(&profile, &secrets).await {
+            Ok(_) => panic!("VerifyFull over SSH must fail cleanly for mongodb 3.10.2"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
+
+        // Explicit Require (unverified) continues to build offline on trusted private tunnels.
+        profile.tls = TlsMode::Require;
+        assert!(connect(&profile, &secrets).await.is_ok());
+
+        // mongodb+srv:// with default Prefer uses verified TLS and must also fail loudly.
+        let mut srv = make_profile("mongodb+srv://cluster0.example.net/app");
+        srv.tls = TlsMode::Prefer;
+        srv.tls_server_name = Some("cluster0.example.net".to_string());
+        let srv_secrets = store_for(&srv, "s3cret");
+        let err = match connect(&srv, &srv_secrets).await {
+            Ok(_) => panic!("SRV Prefer over SSH must fail cleanly for mongodb 3.10.2"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
     }
 }

@@ -10,13 +10,13 @@ use prism_core::{
     KvDatabase, KvTtl, KvValue, ResourceDetail, ResourceKind, ResourceProvider, ResourceRef,
     ResourceSummary, ServiceKind, StatusLevel, ensure_writable,
 };
-use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use redis::aio::{ConnectionManager, ConnectionManagerConfig, MultiplexedConnection};
 use redis::{Client, FromRedisValue};
 use serde_json::Value;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::config::{DEFAULT_DATABASES, RedisEndpoint};
+use crate::config::{DEFAULT_DATABASES, RedisEndpoint, RedisTls};
 use crate::value::{
     COLLECTION_PAGE, DEFAULT_MAX_BYTES, RANGE_LAST, RANGE_PAGE, STREAM_PAGE, array_json,
     collection_length_command, count_to_u64, key_text, member_text, normalize_cursor,
@@ -45,9 +45,15 @@ static ROOT_KINDS: LazyLock<Vec<ResourceKind>> =
 /// databases with `SELECT` would leak the selection into concurrent callers. Each logical database
 /// therefore gets its own manager, while handles returned by
 /// [`KeyValueProvider::for_database`] share this map.
+#[derive(Clone)]
+enum RedisConn {
+    Managed(ConnectionManager),
+    Tunneled(MultiplexedConnection),
+}
+
 struct ConnectionPool {
     endpoint: Arc<RedisEndpoint>,
-    managers: Arc<Mutex<HashMap<u32, ConnectionManager>>>,
+    managers: Arc<Mutex<HashMap<u32, RedisConn>>>,
 }
 
 impl ConnectionPool {
@@ -58,8 +64,8 @@ impl ConnectionPool {
         }
     }
 
-    /// Returns a manager connected to `db`, creating and caching it on first use.
-    async fn manager(&self, db: u32) -> CoreResult<ConnectionManager> {
+    /// Returns a connection handle for `db`, creating and caching it on first use.
+    async fn manager(&self, db: u32) -> CoreResult<RedisConn> {
         let mut managers = self.managers.lock().await;
         if let Some(manager) = managers.get(&db) {
             return Ok(manager.clone());
@@ -68,26 +74,69 @@ impl ConnectionPool {
         if self.endpoint.tls().is_enabled() {
             crate::config::ensure_ring_provider();
         }
-        let client = Client::open(self.endpoint.connection_info(db))
-            .map_err(|err| map_redis_error("could not build the Redis client", err))?;
-        let config = ConnectionManagerConfig::new()
-            .set_connection_timeout(Some(CONNECTION_TIMEOUT))
-            .set_response_timeout(Some(RESPONSE_TIMEOUT))
-            .set_min_delay(Duration::from_millis(100))
-            .set_max_delay(Duration::from_millis(250))
-            .set_number_of_retries(CONNECTION_RETRIES);
-        let manager = ConnectionManager::new_with_config(client, config)
-            .await
-            .map_err(|err| map_redis_error("could not connect to Redis", err))?;
+        let conn = if let (RedisTls::VerifyFull, Some(sni)) =
+            (self.endpoint.tls(), self.endpoint.tls_server_name())
+        {
+            connect_tunneled_verified(&self.endpoint, sni, db).await?
+        } else {
+            let client = Client::open(self.endpoint.connection_info(db))
+                .map_err(|err| map_redis_error("could not build the Redis client", err))?;
+            let config = ConnectionManagerConfig::new()
+                .set_connection_timeout(Some(CONNECTION_TIMEOUT))
+                .set_response_timeout(Some(RESPONSE_TIMEOUT))
+                .set_min_delay(Duration::from_millis(100))
+                .set_max_delay(Duration::from_millis(250))
+                .set_number_of_retries(CONNECTION_RETRIES);
+            let manager = ConnectionManager::new_with_config(client, config)
+                .await
+                .map_err(|err| map_redis_error("could not connect to Redis", err))?;
+            RedisConn::Managed(manager)
+        };
 
-        managers.insert(db, manager.clone());
-        Ok(manager)
+        managers.insert(db, conn.clone());
+        Ok(conn)
     }
 
-    /// Drops every cached manager, closing the physical connections when the last clone is gone.
+    /// Drops every cached connection, closing the physical sockets when the last clone is gone.
     async fn clear(&self) {
         self.managers.lock().await.clear();
     }
+}
+
+async fn connect_tunneled_verified(
+    endpoint: &RedisEndpoint,
+    sni: &str,
+    db: u32,
+) -> CoreResult<RedisConn> {
+    let server_name = rustls::pki_types::ServerName::try_from(sni.to_string()).map_err(|_| {
+        CoreError::InvalidProfile(format!("invalid TLS server name override: {sni}"))
+    })?;
+    let connector = crate::config::build_verified_tls_connector()?;
+    let dial_host = endpoint.host().trim_matches(['[', ']']);
+    let tcp = tokio::time::timeout(
+        CONNECTION_TIMEOUT,
+        tokio::net::TcpStream::connect((dial_host, endpoint.port())),
+    )
+    .await
+    .map_err(|_| CoreError::Timeout)?
+    .map_err(|err| CoreError::Connection(format!("could not connect to Redis tunnel: {err}")))?;
+    let tls_stream = tokio::time::timeout(CONNECTION_TIMEOUT, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| CoreError::Timeout)?
+        .map_err(|err| CoreError::Connection(format!("Redis TLS handshake failed: {err}")))?;
+    let (conn, driver) = tokio::time::timeout(
+        CONNECTION_TIMEOUT,
+        MultiplexedConnection::new_with_config(
+            &endpoint.redis_settings(db),
+            tls_stream,
+            redis::AsyncConnectionConfig::default(),
+        ),
+    )
+    .await
+    .map_err(|_| CoreError::Timeout)?
+    .map_err(|err| map_redis_error("could not initialize tunneled Redis session", err))?;
+    tokio::spawn(driver);
+    Ok(RedisConn::Tunneled(conn))
 }
 
 /// Redis connection provider.
@@ -143,11 +192,16 @@ impl RedisProvider {
 
     /// Runs `command` against logical database `db`.
     async fn query<T: FromRedisValue>(&self, db: u32, command: &redis::Cmd) -> CoreResult<T> {
-        let mut manager = self.pool.manager(db).await?;
-        command
-            .query_async(&mut manager)
-            .await
-            .map_err(|err| map_redis_error("Redis command failed", err))
+        let manager = self.pool.manager(db).await?;
+        let result = match manager {
+            RedisConn::Managed(mut conn) => command.query_async(&mut conn).await,
+            RedisConn::Tunneled(mut conn) => {
+                tokio::time::timeout(RESPONSE_TIMEOUT, command.query_async(&mut conn))
+                    .await
+                    .map_err(|_| CoreError::Timeout)?
+            }
+        };
+        result.map_err(|err| map_redis_error("Redis command failed", err))
     }
 
     /// Runs `command` against this handle's database.
@@ -760,5 +814,42 @@ mod tests {
         assert!(provider.read_only());
         assert_eq!(provider.kind(), ServiceKind::Redis);
         assert_eq!(provider.id(), profile.id);
+    }
+
+    #[tokio::test]
+    async fn tunneled_verified_connect_rejects_invalid_sni_and_non_tls_peer() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.write_all(b"+PONG\r\n").await;
+            }
+        });
+
+        let endpoint = RedisEndpoint::new(
+            "127.0.0.1",
+            port,
+            0,
+            crate::config::RedisAuth::new(None, None),
+        )
+        .with_tls(RedisTls::VerifyFull)
+        .with_tls_server_name(Some("cache.prod.internal".to_string()));
+
+        // Invalid SNI fails cleanly before dialing.
+        let invalid = connect_tunneled_verified(&endpoint, "bad host name", 0).await;
+        assert!(matches!(invalid, Err(CoreError::InvalidProfile(_))));
+
+        // Plaintext server must fail TLS verification (never silently downgrade to plaintext).
+        let plain_err = connect_tunneled_verified(&endpoint, "cache.prod.internal", 0).await;
+        match plain_err {
+            Err(CoreError::Connection(_)) | Err(CoreError::Internal(_)) => {}
+            Ok(_) => panic!("verified tunneled Redis must never accept plaintext"),
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+        let _ = server.await;
     }
 }

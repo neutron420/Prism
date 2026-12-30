@@ -20,11 +20,21 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Opens a TDS connection, following a single server routing redirect.
 pub async fn connect(config: &Config) -> CoreResult<MssqlClient> {
+    connect_with_target(config, None).await
+}
+
+/// Opens a TDS connection using an optional override TCP address (for SSH tunnels) while keeping
+/// `config`'s host for `rustls` TLS SNI and certificate hostname verification.
+pub async fn connect_with_target(
+    config: &Config,
+    tcp_addr: Option<&str>,
+) -> CoreResult<MssqlClient> {
     let mut current = config.clone();
+    let mut current_tcp_addr = tcp_addr.map(str::to_string);
     let mut direct = false;
 
     for attempt in 0..2 {
-        let stream = connect_tcp(&current, direct).await?;
+        let stream = connect_tcp(&current, current_tcp_addr.as_deref(), direct).await?;
         let result = tokio::time::timeout(
             CONNECT_TIMEOUT,
             Client::connect(current.clone(), stream.compat_write()),
@@ -38,6 +48,7 @@ pub async fn connect(config: &Config) -> CoreResult<MssqlClient> {
                 tracing::info!(%host, port, "SQL Server redirected the connection");
                 current.host(host);
                 current.port(port);
+                current_tcp_addr = None;
                 // `Config` has no public way to clear `instance_name`; connect directly to the
                 // routed address instead of asking the SQL Browser again.
                 direct = true;
@@ -51,10 +62,21 @@ pub async fn connect(config: &Config) -> CoreResult<MssqlClient> {
     ))
 }
 
-/// Opens the raw TCP stream for the first connection or a routed retry.
-async fn connect_tcp(config: &Config, direct: bool) -> CoreResult<TcpStream> {
+/// Opens the raw TCP stream for the first connection, a tunnel override, or a routed retry.
+async fn connect_tcp(
+    config: &Config,
+    tcp_addr: Option<&str>,
+    direct: bool,
+) -> CoreResult<TcpStream> {
     let address = config.get_addr();
-    let stream = if direct {
+    let stream = if let Some(tunnel_addr) = tcp_addr {
+        tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(tunnel_addr))
+            .await
+            .map_err(|_| CoreError::Timeout)?
+            .map_err(|err| {
+                CoreError::Connection(format!("could not connect to {tunnel_addr}: {err}"))
+            })?
+    } else if direct {
         tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address.as_str()))
             .await
             .map_err(|_| CoreError::Timeout)?
